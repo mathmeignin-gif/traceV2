@@ -109,6 +109,7 @@ export function mockDirections(profile, body) {
 
 // À utiliser à la place de fetch dans les tests.
 export const mockFetch = async (url, init) => {
+  if (url.includes('/openpoiservice/')) return { ok: true, status: 200, json: async () => ({ features: [] }) };
   const profile = url.match(/directions\/([^/]+)\//)?.[1];
   const { status, json } = mockDirections(profile, JSON.parse(init.body));
   return { ok: status === 200, status, json: async () => json, text: async () => JSON.stringify(json) };

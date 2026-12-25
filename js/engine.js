@@ -1,13 +1,18 @@
 // Cherche des parcours à la bonne distance, puis garde les 3 meilleurs et les plus différents.
 import {
-  dist, bearing, moveTo, pathLength, cutAt, mirror, pruneSpurs, climb, overlap, retrace, direction, sideOf,
+  dist, bearing, moveTo, pathLength, cutAt, mirror, pruneSpurs, climb, overlap, retrace, direction, sideOf, sample,
 } from './geo.js';
 import { RouteError } from './ors.js';
 
+const NATURAL_GROUND = new Set([2, 8, 10, 11, 12, 15, 17]); // terre, gravier, sable, herbe…
+const PARK_REACH = 200; // mètres autour du centre d'un parc
+const PARK_MAX_KM = 35;
+const PARK_WAIT = 14_000;
+
 export const TOLERANCE = 0.05;
-const AIM = 0.04; // on s'arrête d'ajuster dès 4 % d'écart
+const AIM = 0.047; // en dessous, inutile d'ajuster encore
 const WANTED = 3;
-const MAX_CALLS = 30;
+const MAX_CALLS = 24;
 const ROUND_TRIP_MAX = 100_000;
 
 export const ACTIVITIES = {
@@ -36,19 +41,14 @@ export async function planRoutes(req, api, { onProgress = () => {}, rng = Math.r
 
   const baseBody = () => {
     const options = { avoid_features: ['ferries', ...(act.noSteps ? ['steps'] : [])] };
-    const w = {};
-    if (act.foot) {
-      if (req.nature) w.green = 1;
-      if (req.quiet) w.quiet = 1;
-    } else if (req.relief !== 'any') {
-      w.steepness_difficulty = req.relief === 'flat' ? 0 : 3;
-    }
-    if (useWeightings && Object.keys(w).length) options.profile_params = { weightings: w };
+    // Les réglages « vert » et « calme » du service n'ont pas de données en France : on s'appuie sur les parcs.
+    if (useWeightings && !act.foot && req.relief !== 'any')
+      options.profile_params = { weightings: { steepness_difficulty: req.relief === 'flat' ? 0 : 3 } };
     return {
       preference: 'recommended',
       elevation: true,
       instructions: false,
-      extra_info: ['waytype', 'traildifficulty', ...(act.foot ? ['green'] : [])],
+      extra_info: ['waytype', 'surface', 'traildifficulty'],
       options,
     };
   };
@@ -71,8 +71,9 @@ export async function planRoutes(req, api, { onProgress = () => {}, rng = Math.r
     }
   }
 
-  // Trajet passant par des points. Si l'un d'eux tombe loin de tout chemin, on le décale.
-  async function through(points, viaIdx) {
+  // Trajet passant par des points. Si l'un d'eux tombe loin de tout chemin (mer, lac, montagne),
+  // on le rapproche du départ, où l'on sait qu'il y a des chemins.
+  async function through(points, viaIdx, retries = 3) {
     let pts = points;
     for (let attempt = 0; ; attempt++) {
       try {
@@ -81,9 +82,11 @@ export async function planRoutes(req, api, { onProgress = () => {}, rng = Math.r
       } catch (e) {
         if (e.kind !== 'nopoint' && e.kind !== 'noroute') throw e;
         const fixed = (i) => i === 0 || i === viaIdx || samePlace(points[i], req.end) || samePlace(points[i], req.start);
-        if (attempt >= 2 || points.every((_, i) => fixed(i))) throw e;
-        const shift = 0.06 * crowLength(points) * (attempt + 1);
-        pts = points.map((p, i) => (fixed(i) ? p : moveTo(p, rng() * 360, Math.min(3000, shift))));
+        forget(e.message);
+        const named = Number(e.message.match(/specified coordinate (\d+)/)?.[1] ?? -1);
+        const guilty = (i) => !fixed(i) && (named < 0 || fixed(named) || i === named);
+        if (attempt >= retries || !points.some((_, i) => guilty(i))) throw e;
+        pts = pts.map((p, i) => (guilty(i) ? moveTo(p, bearing(p, points[0]), 0.35 * dist(p, points[0])) : p));
       }
     }
   }
@@ -116,17 +119,53 @@ export async function planRoutes(req, api, { onProgress = () => {}, rng = Math.r
 
   const start = req.start;
 
+  // Parcs autour du départ, du plus intéressant au moins intéressant.
+  let parks = [];
+  if (req.nature && api.parks && req.km <= PARK_MAX_KM && req.activity !== 'route') {
+    onProgress(0, 'parks');
+    // Un bonus, jamais un blocage : si ce service est lent ou en panne, on cherche sans lui.
+    let timer;
+    const late = new Promise((ok) => { timer = setTimeout(ok, PARK_WAIT, []); });
+    parks = rankParks(await Promise.race([api.parks(start).catch(() => []), late]));
+    clearTimeout(timer);
+  }
+
+  // Oublie un parc sans accès (fermé, privé) signalé par le service : « … (lon lat) ».
+  function forget(message) {
+    for (const [, lon, lat] of message.matchAll(/(-?\d+\.\d+)[ ,]+(-?\d+\.\d+)/g))
+      parks = parks.filter((k) => Math.abs(k.point[0] - lon) > 1e-5 || Math.abs(k.point[1] - lat) > 1e-5);
+  }
+
+  // Remplace un point de passage par un parc proche, s'il y en a un.
+  function attract(pts, reach) {
+    const used = new Set();
+    return pts.map((p, i) => {
+      if (i === 0 || i === pts.length - 1) return p;
+      let best = null;
+      for (const k of parks) {
+        const d = dist(k.point, p);
+        if (d > reach || used.has(k) || dist(k.point, start) < reach * 0.5) continue;
+        const value = k.value - (3 * d) / reach;
+        if (!best || value > best.value) best = { k, value };
+      }
+      if (!best) return p;
+      used.add(best.k);
+      return best.k.point;
+    });
+  }
+
   // Chaque stratégie rend une fonction (numéro d'essai) -> tracé ajusté.
   const spin = rng() * 360;
   // Décalages tirés au sort : relancer la recherche donne d'autres parcours.
   const shift = Math.floor(rng() * 6);
   const jitter = Array.from({ length: 16 }, () => rng() - 0.5);
-  const heading = (i) => (spin + [0, 180, 90, 270, 45, 225, 135, 315][i % 8]) % 360;
+  const heading = (i) => (spin + [0, 180, 90, 270, 45, 225, 135, 315][i % 8] + (i >= 8 ? 22.5 : 0)) % 360;
 
   const strategies = {
     boucle: (i) => {
       if (req.via) return loopVia(i);
       if (target > ROUND_TRIP_MAX * 0.95 || strategies.noRoundTrip) return polygonLoop(i);
+      if (parks.length && i % 3 !== 2) return polygonLoop(i);
       const seed = 1 + Math.floor(rng() * 100_000);
       return fit(async (length) => {
         const { track } = await ask({
@@ -170,10 +209,10 @@ export async function planRoutes(req, api, { onProgress = () => {}, rng = Math.r
   // Boucle par étapes, sans l'outil automatique du service.
   function polygonLoop(i) {
     const n = target > 60_000 ? 5 : 4;
-    return fit(
-      (c) => through(circle(c / (2 * n * Math.sin(Math.PI / n)), heading(i), i % 2 ? -1 : 1, n)),
-      target / 1.3,
-    );
+    return fit((c) => {
+      const r = c / (2 * n * Math.sin(Math.PI / n));
+      return through(attract(circle(r, heading(i), i % 2 ? -1 : 1, n), r * 0.6));
+    }, target / 1.3);
   }
 
   // Grande boucle passant par un lieu : un cercle où le lieu est inséré au meilleur endroit.
@@ -236,7 +275,9 @@ export async function planRoutes(req, api, { onProgress = () => {}, rng = Math.r
     }
     let far = length / 1.1;
     for (let k = 0; k < 3; k++, far *= 1.4) {
-      const track = await through([start, moveTo(start, heading(i), far)]);
+      const goal = moveTo(start, heading(i), far);
+      const step = parks.length ? attract([start, moveTo(start, heading(i), far * 0.45), goal], far * 0.3)[1] : null;
+      const track = await through(step ? [start, step, goal] : [start, goal], undefined, 0);
       if (pathLength(track.coords) >= length * 0.99) return cutAt(track, length);
     }
     return null;
@@ -278,11 +319,11 @@ export async function planRoutes(req, api, { onProgress = () => {}, rng = Math.r
   // --- Recherche ---
   const found = [];
   const errors = [];
-  const pool = req.relief === 'any' ? WANTED + 1 : WANTED + 3; // plus de choix si le relief compte
+  const pool = req.relief === 'any' && !parks.length ? WANTED + 1 : WANTED + 2; // plus de choix si le relief ou la nature comptent
   let next = 0;
 
   const fresh = (r) => {
-    const mix = analyse(r.track);
+    const mix = analyse(r.track, parks);
     const turns = req.mode === 'boucle' || req.mode === 'arrivee' ? retrace(r.track.coords) : 0;
     const { up, down } = climb(r.track.coords);
     return { ...r, mix, retrace: turns, up, down, cost: score(r, mix, turns, up, req, act) };
@@ -334,10 +375,34 @@ export async function planRoutes(req, api, { onProgress = () => {}, rng = Math.r
       down: r.down,
       mix: r.mix,
       heading: req.mode === 'arrivee' ? sideOf(r.track.coords) : direction(r.track.coords),
+      parks: parksOn(r.track.coords, parks),
       viaName: req.via ? req.viaName : undefined,
       endName: req.mode === 'arrivee' ? req.endName : undefined,
     })),
   };
+}
+
+// Un grand parc nommé vaut mieux qu'un square ; une place arborée ne compte presque pas.
+export function rankParks(list) {
+  return list
+    .map((k) => {
+      let value = k.view ? 0.5 : 1;
+      if (k.large) value += 1;
+      if (/^(parc|bois|for[êe]t|domaine|plaine|[îi]le|berges|coul[ée]e|promenade|jardin des plantes)/i.test(k.name)) value += 2;
+      if (/^(square|place|placette|parvis|esplanade)/i.test(k.name)) value -= 1.5;
+      if (!k.name) value -= 0.5;
+      return { ...k, value };
+    })
+    .filter((k) => k.value >= 0.5)
+    .sort((a, b) => b.value - a.value);
+}
+
+function parksOn(coords, parks) {
+  const pts = sample(coords, 50);
+  return parks
+    .filter((k) => k.name && k.value >= 1.5 && pts.some((p) => dist(p, k.point) < PARK_REACH))
+    .slice(0, 3)
+    .map((k) => k.name);
 }
 
 const median = (list) => [...list].sort((a, b) => a - b)[list.length >> 1];
@@ -357,9 +422,9 @@ function solve(f, value) {
 }
 
 // Répartition des types de voies, en part de la distance.
-export function analyse({ coords, seg }) {
+export function analyse({ coords, seg }, parks = []) {
   if (!seg.way) return null;
-  const sum = { major: 0, road: 0, soft: 0, steps: 0, green: 0, hard: 0 };
+  const sum = { major: 0, road: 0, soft: 0, steps: 0, nature: 0, hard: 0 };
   let total = 0;
   for (let i = 1; i < coords.length; i++) {
     const d = dist(coords[i - 1], coords[i]);
@@ -369,7 +434,9 @@ export function analyse({ coords, seg }) {
     else if (w === 2) sum.road += d;
     else if (w >= 4 && w <= 7) sum.soft += d;
     else if (w === 8) sum.steps += d;
-    if (seg.green) sum.green += (d * seg.green[i - 1]) / 10;
+    // Nature : sentier, sol naturel, ou allée au cœur d'un parc.
+    if (w === 4 || w === 5 || NATURAL_GROUND.has(seg.ground?.[i - 1]) ||
+      (w >= 6 && parks.some((k) => k.value >= 1 && dist(k.point, coords[i]) < PARK_REACH))) sum.nature += d;
     if (seg.hard && seg.hard[i - 1] >= 3) sum.hard += d;
   }
   for (const k of Object.keys(sum)) sum[k] = +(sum[k] / (total || 1)).toFixed(3);
@@ -381,7 +448,7 @@ function score(r, mix, turns, up, req, act) {
   let cost = 12 * Math.max(0, r.err - TOLERANCE) + 1.5 * turns;
   if (mix) {
     if (req.quiet) cost += 5 * mix.major + (act.foot ? 1.2 : 0.3) * mix.road;
-    if (req.nature) cost -= (req.activity === 'route' ? 0.3 : 1) * mix.soft + 0.8 * mix.green;
+    if (req.nature) cost -= req.activity === 'route' ? 0.3 * mix.soft : 0.4 * mix.soft + 2.5 * mix.nature;
     if (req.activity === 'course') cost += 3 * mix.steps + 2 * mix.hard;
     if (req.activity === 'marche') cost += mix.hard;
   }

@@ -85,6 +85,26 @@ export function createClient({ getKey, fetchFn = (...a) => fetch(...a), onWait =
         label: f.properties.label ?? f.properties.name,
       }));
     },
+    // Parcs, réserves et points de vue autour d'un lieu (carré d'environ 4,5 km, maximum du service).
+    async parks([lon, lat]) {
+      const c = Math.cos((lat * Math.PI) / 180);
+      const dy = (3450 * c) / 111320;
+      const dx = dy / c;
+      const box = [[lon - dx, lat - dy], [lon + dx, lat + dy]];
+      const [[w, s], [e, n]] = box;
+      const data = await call('/openpoiservice/v0/pois', {
+        body: {
+          request: 'pois', limit: 400, filters: { category_ids: [279, 280, 627] },
+          geometry: { bbox: box, geojson: { type: 'Polygon', coordinates: [[[w, s], [e, s], [e, n], [w, n], [w, s]]] } },
+        },
+      });
+      return (data.features ?? []).map((f) => ({
+        point: f.geometry.coordinates.slice(0, 2).map((v) => +v.toFixed(5)),
+        name: f.properties.osm_tags?.name ?? '',
+        large: f.properties.osm_type === 2,
+        view: '627' in (f.properties.category_ids ?? {}),
+      }));
+    },
     // Vérifie la clé avec un mini-trajet.
     check: () => call('/openrouteservice/v2/directions/foot-walking/geojson', {
       body: { coordinates: [[2.3488, 48.8534], [2.3522, 48.8566]], instructions: false }, limited: true,
@@ -105,7 +125,7 @@ export function toTrack(feature) {
     seg[name] = arr;
   };
   read('way', 'waytype', 'waytypes');
-  read('green', 'green');
+  read('ground', 'surface');
   read('hard', 'traildifficulty');
   return { track: { coords, seg }, wayPoints: feature.properties.way_points ?? [] };
 }

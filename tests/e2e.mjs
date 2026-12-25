@@ -44,6 +44,10 @@ async function open(browser, opts = {}) {
     const u = new URL(q.url());
     if (u.pathname === '/pelias/v1/autocomplete')
       return r.fulfill({ headers: cors, json: { features: [{ geometry: { coordinates: [2.3628, 48.8648] }, properties: { name: 'Place <b>République</b>', label: 'Place de la République, Paris, France' } }] } });
+    if (u.pathname === '/openpoiservice/v0/pois')
+      return r.fulfill({ headers: cors, json: { features: [
+        { geometry: { coordinates: [2.3700, 48.8650] }, properties: { osm_type: 2, category_ids: { 280: {} }, osm_tags: { name: 'Parc <i>Nord</i>' } } },
+        { geometry: { coordinates: [2.3300, 48.8400] }, properties: { osm_type: 2, category_ids: { 280: {} }, osm_tags: { name: 'Parc Ouest' } } }] } });
     const profile = u.pathname.match(/^\/openrouteservice\/v2\/directions\/([^/]+)\/geojson$/)?.[1];
     assert.ok(profile, u.pathname);
     const body = q.postDataJSON();
@@ -126,7 +130,7 @@ try {
   }), 'les 3 parcours ne tiennent pas dans la carte');
   const last = sent.at(-1);
   assert.equal(last.profile, 'foot-walking');
-  assert.deepEqual(last.body.options.profile_params, { weightings: { green: 1, quiet: 1 } });
+  assert.ok(sent.some((s) => s.body.coordinates.some((c) => c[0] === 2.37 && c[1] === 48.865)), 'un parc sert de passage');
   assert.ok(last.body.options.avoid_features.includes('steps'));
   await page.waitForTimeout(500);
   await shot('05-resultats');

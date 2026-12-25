@@ -22,7 +22,7 @@ for (const [mode, activity, km] of cases) {
   test(`${mode} ${activity} ${km} km : 3 parcours différents à 5 % près`, async () => {
     const { routes, calls } = await plan({ mode, activity, km });
     assert.equal(routes.length, 3);
-    assert.ok(calls <= 30, `${calls} appels`);
+    assert.ok(calls <= 27, `${calls} appels`);
     for (const r of routes) {
       assert.ok(Math.abs(pathLength(r.coords) - km * 1000) <= km * 1000 * 0.052, `${r.distance} m`);
       assert.ok(dist(r.coords[0], start) < 1500);
@@ -64,19 +64,39 @@ for (const mode of ['boucle', 'retour', 'surprise', 'arrivee']) {
   });
 }
 
+test('nature : les boucles sont attirées par les parcs, pas par les places', async () => {
+  const parcs = [[2.3700, 48.8650, 'Parc A'], [2.3300, 48.8400, 'Parc B'], [2.3750, 48.8400, 'Bois C'], [2.3250, 48.8650, 'Place D']]
+    .map(([x, y, name]) => ({ point: [x, y], name, large: true, view: false }));
+  const api = { ...client(), parks: async () => parcs };
+  const go = (nature) => planRoutes({ ...base, nature }, api, { rng: seeded(5) });
+  const names = (await go(true)).routes.flatMap((r) => r.parks);
+  assert.ok(names.length >= 1, names.join());
+  assert.ok(!names.includes('Place D'));
+  assert.deepEqual((await go(false)).routes.flatMap((r) => r.parks), []);
+  const closed = async (url, init) => {
+    const c = JSON.parse(init.body).coordinates;
+    const i = c.findIndex((p) => p[0] === 2.37 && p[1] === 48.865);
+    return i < 0 ? mockFetch(url, init) : { ok: false, status: 404, text: async () => JSON.stringify({ error: { code: 2009, message: `Unable to find a route between points ${i} (${c[i - 1].join(' ')}) and ${i + 1} (${c[i].join(' ')})` } }) };
+  };
+  const shut = await planRoutes({ ...base, nature: true }, { ...client(closed), parks: async () => parcs }, { rng: seeded(5) });
+  assert.equal(shut.routes.length, 3, 'un parc fermé est contourné');
+  const down = { ...client(), parks: async () => { throw new RouteError('server', 'panne'); } };
+  assert.equal((await planRoutes(base, down, { rng: seeded(5) })).routes.length, 3, 'les parcs en panne ne bloquent rien');
+});
+
 test('passage trop loin : message clair', async () => {
   await assert.rejects(plan({ mode: 'retour', km: 5, via: [2.45, 48.9] }), /trop loin/);
 });
 
 test('si le service refuse les préférences fines, la recherche aboutit quand même', async () => {
-  const picky = async (url, init) => JSON.parse(init.body).options.profile_params
+  const picky = async (url, init) => JSON.parse(init.body).options?.profile_params
     ? { ok: false, status: 400, text: async () => '{"error":{"code":2003,"message":"weightings"}}' }
     : mockFetch(url, init);
-  assert.equal((await plan({}, 42, picky)).routes.length, 3);
+  assert.equal((await plan({ activity: 'vtt', km: 25, relief: 'flat' }, 42, picky)).routes.length, 3);
 });
 
 test('si les boucles automatiques sont refusées, elles sont construites par étapes', async () => {
-  const noRt = async (url, init) => JSON.parse(init.body).options.round_trip
+  const noRt = async (url, init) => JSON.parse(init.body).options?.round_trip
     ? { ok: false, status: 400, text: async () => '{"error":{"code":2018,"message":"round_trip"}}' }
     : mockFetch(url, init);
   assert.equal((await plan({}, 42, noRt)).routes.length, 3);

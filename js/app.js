@@ -65,6 +65,18 @@ const api = createClient({
   onWait: (s) => { const el = $('#progress'); if (el) el.textContent = `Le service me demande de patienter ${s} s…`; },
 });
 
+// Les parcs d'un secteur changent rarement et le service met parfois 10 s à répondre : on les garde 60 jours.
+const askParks = api.parks;
+api.parks = async (p) => {
+  const id = p.map((v) => v.toFixed(2)).join();
+  const saved = settings.parks ?? {};
+  if (saved[id] && Date.now() - saved[id].at < 60 * 86400_000) return saved[id].list;
+  const list = await askParks(p);
+  const recent = Object.entries(saved).sort((a, b) => b[1].at - a[1].at).slice(0, 7);
+  saveSettings({ parks: { ...Object.fromEntries(recent), [id]: { at: Date.now(), list } } });
+  return list;
+};
+
 const map = createMap($('#map'), {
   onTap: (p) => { if (picking) setPoint(picking, p, 'Point sur la carte'); },
   onDrag: (kind, p) => setPoint(kind, p, 'Point sur la carte'),
@@ -181,8 +193,8 @@ function renderPlan() {
     ${pointRow('via', 'Passer par (facultatif)', 'map-marker-plus', 'Aucun lieu imposé', true)}</div></div>
 
   <div class="block"><h2>Préférences</h2><div class="rows">
-    ${toggleRow('nature', 'Nature', 'Parcs, chemins et voies vertes')}
-    ${toggleRow('quiet', 'Éviter les grands axes', 'Routes principales en dernier recours')}</div>
+    ${toggleRow('nature', 'Nature', 'Parcs, sentiers et sols naturels')}
+    ${toggleRow('quiet', 'Éviter les grands axes', 'Chaussée des routes principales en dernier recours')}</div>
     <div class="tiles three" role="radiogroup" aria-label="Relief" style="margin-top:8px">
     ${tile('relief', 'any', form.relief, 'Tout relief')}${tile('relief', 'flat', form.relief, 'Plutôt plat')}${tile('relief', 'hilly', form.relief, 'Vallonné')}</div></div>
 
@@ -220,7 +232,7 @@ async function find() {
   if (p) { p.hidden = false; p.textContent = 'Calcul des premiers parcours'; }
   try {
     const { routes, notes } = await planRoutes({ ...form, km: form.km }, api, {
-      onProgress: (n) => { if (p) p.textContent = n ? `${n} parcours sur 3` : 'Calcul des premiers parcours'; },
+      onProgress: (n, step) => { if (p) p.textContent = step === 'parks' ? 'Je repère les parcs autour du départ' : n ? `${n} parcours sur 3` : 'Calcul des premiers parcours'; },
     });
     const stamp = Date.now();
     routes.forEach((r, i) => { r.id = `${stamp}-${i}`; r.date = stamp; r.startName = form.startName; });
@@ -256,10 +268,12 @@ function facts(r) {
   const out = [];
   if (r.mix) {
     const pc = (v) => `${Math.round(v * 100)} %`;
-    out.push(`Chemins, pistes et voies piétonnes : ${pc(r.mix.soft)}`);
-    out.push(`Grands axes : ${r.mix.major < 0.005 ? 'aucun' : pc(r.mix.major)}`);
+    if (r.mix.nature >= 0.01) out.push(`Sentiers, sols naturels et parcs : ${pc(r.mix.nature)}`);
+    out.push(`Voies sans voitures, trottoirs compris : ${pc(r.mix.soft)}`);
+    out.push(`Sur la chaussée d’un grand axe : ${r.mix.major < 0.005 ? 'jamais' : pc(r.mix.major)}`);
     if (r.mix.hard >= 0.02) out.push(`Passages difficiles : ${pc(r.mix.hard)}`);
   }
+  if (r.parks?.length) out.push(`Au programme : ${r.parks.map(esc).join(', ')}`);
   if (r.mode === 'arrivee' && r.endName) out.push(`Arrivée : ${esc(r.endName)}`);
   if (r.viaName) out.push(`Passe par : ${esc(r.viaName)}`);
   if (r.offTarget) out.push(`Écart avec tes ${num(r.targetKm)} km : ${num(Math.abs(r.distance / 1000 - r.targetKm))} km`);
