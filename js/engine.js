@@ -10,6 +10,7 @@ const PARK_MAX_KM = 35;
 const PARK_WAIT = 14_000;
 
 export const TOLERANCE = 0.05;
+const ACCEPTABLE = 0.12; // au-delà, un parcours n'est montré que s'il n'y a rien de mieux
 const AIM = 0.047; // en dessous, inutile d'ajuster encore
 const WANTED = 3;
 const MAX_CALLS = 24;
@@ -359,7 +360,7 @@ export async function planRoutes(req, api, { onProgress = () => {}, rng = Math.r
   else if (list.some((r) => r.err > TOLERANCE))
     notes.push('Certains parcours dépassent les 5 % d’écart : le réseau de chemins ne permet pas mieux ici.');
   if (list.length < WANTED && !(req.mode === 'arrivee' && list[0].d > target * (1 + TOLERANCE)))
-    notes.push('Peu de chemins autour de ce départ, je n’ai pas trouvé 3 parcours assez différents.');
+    notes.push('Peu de chemins autour de ce départ : je n’ai pas trouvé 3 parcours différents à la bonne distance.');
 
   return {
     calls,
@@ -389,7 +390,7 @@ export function rankParks(list) {
       let value = k.view ? 0.5 : 1;
       if (k.large) value += 1;
       if (/^(parc|bois|for[êe]t|domaine|plaine|[îi]le|berges|coul[ée]e|promenade|jardin des plantes)/i.test(k.name)) value += 2;
-      if (/^(square|place|placette|parvis|esplanade)/i.test(k.name)) value -= 1.5;
+      if (/^(square|place|placette|parvis|esplanade|jardinet)/i.test(k.name)) value -= 1.5;
       if (!k.name) value -= 0.5;
       return { ...k, value };
     })
@@ -399,10 +400,10 @@ export function rankParks(list) {
 
 function parksOn(coords, parks) {
   const pts = sample(coords, 50);
-  return parks
+  const names = parks
     .filter((k) => k.name && k.value >= 1.5 && pts.some((p) => dist(p, k.point) < PARK_REACH))
-    .slice(0, 3)
     .map((k) => k.name);
+  return [...new Set(names)].slice(0, 3);
 }
 
 const median = (list) => [...list].sort((a, b) => a - b)[list.length >> 1];
@@ -467,6 +468,7 @@ export function choose(found, wanted) {
     for (const r of ranked) {
       if (list.length >= wanted) break;
       if (strict && r.err > TOLERANCE) continue;
+      if (r.err > ACCEPTABLE && list.length) continue;
       if (!list.includes(r) && list.every((o) => overlap(r.track.coords, o.track.coords) < limit)) list.push(r);
     }
   }

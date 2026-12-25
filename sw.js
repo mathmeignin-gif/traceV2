@@ -1,5 +1,5 @@
 // Appli disponible sans réseau. VERSION est mise à jour par « npm run stamp ».
-const VERSION = 'b72775618b';
+const VERSION = 'b513dbb5c8';
 const SHELL = `trace-${VERSION}`;
 const TILES = 'trace-carte';
 const MAX_TILES = 1500;

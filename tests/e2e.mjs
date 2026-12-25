@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { readFileSync, mkdirSync } from 'node:fs';
 import { mockDirections } from './mock-ors.mjs';
-import { sample } from '../js/geo.js';
+import { sample, moveTo } from '../js/geo.js';
 const { chromium, devices: { 'iPhone 13': { defaultBrowserType, ...iphone } } } = createRequire(import.meta.url)('playwright');
 
 const shots = process.argv[2];
@@ -17,6 +17,8 @@ await new Promise((r) => server.stdout.once('data', r));
 const START = { longitude: 2.3488, latitude: 48.8534, accuracy: 8 };
 const TILE = '<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"><rect width="256" height="256" fill="#eef0ea"/><path d="M0 70H256M0 190H256M80 0V256M200 0V256" stroke="#fff" stroke-width="9"/><path d="M95 85h90v90H95z" fill="#cfe3c0"/><path d="M0 235Q128 205 256 240" stroke="#a9cbe0" stroke-width="12" fill="none"/></svg>';
 const sent = [];
+// Des parcs simulés tout autour du départ.
+const PARKS = [900, 1500, 2100].flatMap((r) => Array.from({ length: 12 }, (_, i) => moveTo([START.longitude, START.latitude], i * 30, r).map((v) => +v.toFixed(5))));
 
 // Part de pixels rouges sur la carte : vérifie que le tracé est vraiment visible.
 async function redOnMap(page) {
@@ -45,9 +47,7 @@ async function open(browser, opts = {}) {
     if (u.pathname === '/pelias/v1/autocomplete')
       return r.fulfill({ headers: cors, json: { features: [{ geometry: { coordinates: [2.3628, 48.8648] }, properties: { name: 'Place <b>République</b>', label: 'Place de la République, Paris, France' } }] } });
     if (u.pathname === '/openpoiservice/v0/pois')
-      return r.fulfill({ headers: cors, json: { features: [
-        { geometry: { coordinates: [2.3700, 48.8650] }, properties: { osm_type: 2, category_ids: { 280: {} }, osm_tags: { name: 'Parc <i>Nord</i>' } } },
-        { geometry: { coordinates: [2.3300, 48.8400] }, properties: { osm_type: 2, category_ids: { 280: {} }, osm_tags: { name: 'Parc Ouest' } } }] } });
+      return r.fulfill({ headers: cors, json: { features: PARKS.map((c, i) => ({ geometry: { coordinates: c }, properties: { osm_type: 2, category_ids: { 280: {} }, osm_tags: { name: `Parc <i>${i}</i>` } } })) } });
     const profile = u.pathname.match(/^\/openrouteservice\/v2\/directions\/([^/]+)\/geojson$/)?.[1];
     assert.ok(profile, u.pathname);
     const body = q.postDataJSON();
@@ -130,7 +130,7 @@ try {
   }), 'les 3 parcours ne tiennent pas dans la carte');
   const last = sent.at(-1);
   assert.equal(last.profile, 'foot-walking');
-  assert.ok(sent.some((s) => s.body.coordinates.some((c) => c[0] === 2.37 && c[1] === 48.865)), 'un parc sert de passage');
+  assert.ok(sent.some((s) => s.body.coordinates.some((c) => PARKS.some((k) => k[0] === c[0] && k[1] === c[1]))), 'un parc sert de passage');
   assert.ok(last.body.options.avoid_features.includes('steps'));
   await page.waitForTimeout(500);
   await shot('05-resultats');

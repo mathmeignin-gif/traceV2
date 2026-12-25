@@ -55,7 +55,7 @@ export function createClient({ getKey, fetchFn = (...a) => fetch(...a), onWait =
     try { info = JSON.parse(text); } catch { /* réponse non JSON */ }
     const code = info?.error?.code;
     const detail = info?.error?.message ?? (typeof info?.error === 'string' ? info.error : '') ?? '';
-    if ((res.status === 429 || res.status === 503) && attempt < 2) {
+    if ((res.status === 429 && attempt < 4) || (res.status === 503 && attempt < 2)) {
       onWait(res.status === 429 ? 15 : 3);
       await wait(res.status === 429 ? 15_000 : 3_000);
       return call(path, { params, body, limited }, attempt + 1);

@@ -146,4 +146,7 @@ test('GPX valide et nom protégé', () => {
 test('toutes les activités ont un profil du service', () => {
   for (const a of Object.values(ACTIVITIES)) assert.match(a.profile, /^(foot-(walking|hiking)|cycling-(road|mountain))$/);
   assert.deepEqual(choose([], 3).list, []);
+  const fake = (err, y) => ({ err, cost: 0, track: { coords: [[2, y], [2.1, y]] } });
+  assert.equal(choose([fake(0.01, 48), fake(0.4, 48.1), fake(0.08, 48.2)], 3).list.length, 2, 'un parcours très éloigné de la cible est écarté');
+  assert.equal(choose([fake(0.4, 48)], 3).list.length, 1, 'sauf si c’est le seul');
 });
