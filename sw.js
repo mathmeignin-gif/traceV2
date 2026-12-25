@@ -1,11 +1,11 @@
 // Appli disponible sans réseau. VERSION est mise à jour par « npm run stamp ».
-const VERSION = 'b513dbb5c8';
+const VERSION = '8d4a9063b3';
 const SHELL = `trace-${VERSION}`;
 const TILES = 'trace-carte';
 const MAX_TILES = 1500;
 const FILES = [
   './', 'manifest.webmanifest', 'css/app.css', 'vendor/leaflet/leaflet.css', 'vendor/leaflet/leaflet.js',
-  'js/app.js', 'js/engine.js', 'js/geo.js', 'js/gpx.js', 'js/live.js', 'js/map.js', 'js/ors.js', 'js/store.js', 'js/theme.js',
+  'js/app.js', 'js/engine.js', 'js/geo.js', 'js/gpx.js', 'js/live.js', 'js/loops.js', 'js/map.js', 'js/ors.js', 'js/store.js', 'js/theme.js',
   'icons/sprite.svg', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png',
   'fonts/anton-latin-400-normal.woff2', 'fonts/anton-latin-ext-400-normal.woff2',
   'fonts/montserrat-latin-500-normal.woff2', 'fonts/montserrat-latin-700-normal.woff2',

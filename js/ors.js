@@ -5,32 +5,49 @@ const PER_MINUTE = 38; // le service en autorise 40
 export class RouteError extends Error {
   constructor(kind, message, code) {
     super(message);
-    this.kind = kind; // 'key' | 'quota' | 'offline' | 'nopoint' | 'noroute' | 'params' | 'server'
+    this.kind = kind; // 'stopped' | 'key' | 'quota' | 'offline' | 'nopoint' | 'noroute' | 'params' | 'server'
     this.code = code;
   }
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-export function createClient({ getKey, fetchFn = (...a) => fetch(...a), onWait = () => {}, now = Date.now, wait = sleep }) {
-  let calls = [];
+export function createClient({ getKey, fetchFn = (...a) => fetch(...a), onWait = () => {}, now = Date.now, wait = sleep, history }) {
+  // Les heures d'appel survivent à une fermeture de l'appli : le service, lui, continue de compter.
+  let calls = (history?.load() ?? []).filter((t) => t <= now());
+  let pausedUntil = 0; // pause commune à toutes les demandes quand le service dit stop
 
-  // Fenêtre glissante d'une minute, pour ne jamais dépasser la limite du service.
-  async function slot() {
-    for (;;) {
-      calls = calls.filter((t) => now() - t < 60_000);
-      if (calls.length < PER_MINUTE) break;
-      const ms = 60_000 - (now() - calls[0]) + 200;
-      onWait(Math.ceil(ms / 1000));
-      await wait(ms);
-    }
-    calls.push(now());
+  const recent = () => calls.filter((t) => now() - t < 60_000);
+
+  // Attente interrompue dès que la recherche n'en a plus besoin.
+  function pause(ms, signal) {
+    onWait(Math.ceil(ms / 1000));
+    if (!signal) return wait(ms);
+    return new Promise((ok, no) => {
+      const halt = () => no(new RouteError('stopped', 'Recherche terminée.'));
+      signal.addEventListener('abort', halt, { once: true });
+      wait(ms).then(() => { signal.removeEventListener('abort', halt); ok(); }, no);
+    });
   }
 
-  async function call(path, { params, body, limited } = {}, attempt = 0) {
+  // Fenêtre glissante d'une minute, pour ne jamais dépasser la limite du service.
+  async function slot(signal) {
+    for (;;) {
+      if (signal?.aborted) throw new RouteError('stopped', 'Recherche terminée.');
+      calls = recent();
+      const blocked = pausedUntil - now();
+      if (blocked > 0) await pause(blocked, signal);
+      else if (calls.length >= PER_MINUTE) await pause(60_000 - (now() - calls[0]) + 200, signal);
+      else break;
+    }
+    calls.push(now());
+    history?.save(calls);
+  }
+
+  async function call(path, { params, body, limited, signal } = {}, attempt = 0) {
     const key = getKey();
     if (!key) throw new RouteError('key', "Aucune clé d'accès enregistrée.");
-    if (limited) await slot();
+    if (limited) await slot(signal);
     const url = new URL(BASE + path);
     for (const [k, v] of Object.entries(params ?? {})) url.searchParams.set(k, v);
     let res;
@@ -56,9 +73,9 @@ export function createClient({ getKey, fetchFn = (...a) => fetch(...a), onWait =
     const code = info?.error?.code;
     const detail = info?.error?.message ?? (typeof info?.error === 'string' ? info.error : '') ?? '';
     if ((res.status === 429 && attempt < 4) || (res.status === 503 && attempt < 2)) {
-      onWait(res.status === 429 ? 15 : 3);
-      await wait(res.status === 429 ? 15_000 : 3_000);
-      return call(path, { params, body, limited }, attempt + 1);
+      if (res.status === 429 && limited) pausedUntil = Math.max(pausedUntil, now() + 15_000);
+      else await pause(res.status === 429 ? 15_000 : 3_000, signal);
+      return call(path, { params, body, limited, signal }, attempt + 1);
     }
     if (res.status === 429) throw new RouteError('quota', 'Trop de demandes en une minute. Réessaie dans un instant.');
     if (res.status === 401) throw new RouteError('key', "Ta clé d'accès est refusée. Vérifie-la dans les réglages.");
@@ -71,9 +88,18 @@ export function createClient({ getKey, fetchFn = (...a) => fetch(...a), onWait =
   }
 
   return {
-    async directions(profile, body) {
-      const data = await call(`/openrouteservice/v2/directions/${profile}/geojson`, { body, limited: true });
+    // Nombre de calculs possibles tout de suite, sans attendre.
+    room: () => (pausedUntil > now() ? 0 : Math.max(0, PER_MINUTE - recent().length)),
+    async directions(profile, body, signal) {
+      const data = await call(`/openrouteservice/v2/directions/${profile}/geojson`, { body, limited: true, signal });
       return toTrack(data.features[0]);
+    },
+    // Distances réelles (en mètres) entre tous les points, en un seul appel. Quota à part : 500 par jour.
+    async table(profile, points, signal) {
+      const data = await call(`/openrouteservice/v2/matrix/${profile}`, {
+        body: { locations: points, metrics: ['distance'], units: 'm' }, signal,
+      });
+      return { distances: data.distances, snaps: data.destinations.map((d) => d?.snapped_distance ?? null) };
     },
     async search(text, focus) {
       const params = { text, size: 6, lang: 'fr' };

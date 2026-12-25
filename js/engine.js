@@ -3,6 +3,9 @@ import {
   dist, bearing, moveTo, pathLength, cutAt, mirror, pruneSpurs, climb, overlap, retrace, direction, sideOf, sample,
 } from './geo.js';
 import { RouteError } from './ors.js';
+import { spots, plan, store, measure, join } from './loops.js';
+
+const NET_MAX_KM = 40; // au-delà, les tronçons seraient trop lourds à télécharger
 
 const NATURAL_GROUND = new Set([2, 8, 10, 11, 12, 15, 17]); // terre, gravier, sable, herbe…
 const PARK_REACH = 200; // mètres autour du centre d'un parc
@@ -34,11 +37,19 @@ export const MODES = {
 const km = (m) => (m / 1000).toFixed(1).replace('.', ',');
 const crowLength = pathLength;
 
-export async function planRoutes(req, api, { onProgress = () => {}, rng = Math.random } = {}) {
+// `memo` : ce qu'une recherche identique a laissé (tronçons déjà téléchargés, parcours en réserve ou déjà montrés).
+export async function planRoutes(req, api, { onProgress = () => {}, rng = Math.random, memo = {} } = {}) {
   const act = ACTIVITIES[req.activity];
   const target = req.km * 1000;
   let calls = 0;
   let useWeightings = true;
+
+  // Le service limite les calculs par minute. Quand il faudrait attendre et qu'on a déjà
+  // de quoi proposer 3 bons parcours, on s'arrête là.
+  const found = [...(memo.spare ?? [])];
+  const shown = memo.shown ?? [];
+  const stop = new AbortController();
+  const done = () => stop.signal.aborted || (api.room?.() === 0 && choose(found, WANTED).good >= WANTED);
 
   const baseBody = () => {
     const options = { avoid_features: ['ferries', ...(act.noSteps ? ['steps'] : [])] };
@@ -60,9 +71,10 @@ export async function planRoutes(req, api, { onProgress = () => {}, rng = Math.r
     const { options, ...rest } = extra;
     Object.assign(body, rest);
     Object.assign(body.options, options);
+    if (done()) throw new RouteError('stopped', 'Recherche terminée.');
     calls++;
     try {
-      return await api.directions(act.profile, body);
+      return await api.directions(act.profile, body, stop.signal);
     } catch (e) {
       if (e.kind === 'params' && useWeightings && body.options.profile_params) {
         useWeightings = false;
@@ -153,6 +165,68 @@ export async function planRoutes(req, api, { onProgress = () => {}, rng = Math.r
       used.add(best.k);
       return best.k.point;
     });
+  }
+
+  // Télécharge une centaine de tronçons réels autour du départ, en 3 ou 4 appels.
+  async function download() {
+    const list = spots(start, target, parks, { spin: rng() * 360, via: req.via });
+    const table = await api.table(act.profile, list.map((s) => s.point), stop.signal);
+    const { loops, walks } = plan(list, table, target, { foot: act.foot, calls: req.km <= 15 ? 3 : 2 });
+    const legs = new Map();
+    const describe = (track) => {
+      const d = pathLength(track.coords);
+      const mix = analyse(track, parks);
+      return { mix: mix && Object.fromEntries(Object.entries(mix).map(([k, v]) => [k, v * d])), up: climb(track.coords).up };
+    };
+    await Promise.all(walks.map(async (walk) => {
+      let path = walk;
+      for (let attempt = 0; attempt < 4 && path.length > 2; attempt++) {
+        try {
+          return store(legs, path, await ask({ coordinates: path.map((i) => list[i].point) }), act.foot, describe);
+        } catch (e) {
+          if (e.kind !== 'nopoint' && e.kind !== 'noroute') throw e;
+          // Le service nomme les points fautifs (parc fermé, chemin privé) : on fait sans eux.
+          const named = [...e.message.matchAll(/(-?\d+\.\d+)[ ,]+(-?\d+\.\d+)/g)].map((m) => [+m[1], +m[2]]);
+          const n = Number(e.message.match(/specified coordinate (\d+)/)?.[1] ?? -1);
+          const bad = new Set([path[n], ...list.map((_, i) => i).filter((i) => named.some((p) => dist(p, list[i].point) < 2))]);
+          bad.delete(0);
+          const rest = path.filter((i) => !bad.has(i)).filter((i, k, all) => i !== all[k - 1]);
+          if (rest.length === path.length) return null;
+          path = rest;
+        }
+      }
+      return null;
+    }));
+    return { list, loops, legs };
+  }
+
+  // Assemble les meilleures boucles à partir des tronçons, sans aucun appel.
+  function assemble(net) {
+    const ranked = [];
+    for (const l of measure(net)) {
+      const err = Math.abs(l.d - target) / target;
+      if (err > TOLERANCE * 0.95) continue;
+      const parts = l.keys.map((k) => net.legs.get(k));
+      const share = (k) => parts.reduce((s, p) => s + p.mix[k], 0) / l.raw;
+      const mix = parts.every((p) => p.mix) ? Object.fromEntries(Object.keys(parts[0].mix).map((k) => [k, share(k)])) : null;
+      const up = parts.some((p) => p.up === null) ? null : parts.reduce((s, p) => s + p.up, 0) * (l.d / l.raw);
+      ranked.push({ l, cost: score({ d: l.d, err }, mix, (2 * l.stem) / l.d, up, req, act) + 0.5 * (l.cut / l.raw) + 0.35 * rng() });
+    }
+    ranked.sort((a, b) => a.cost - b.cost);
+    const out = [];
+    // Les meilleures en tout, plus les meilleures de chaque côté : les 3 parcours doivent être différents.
+    const sides = new Map();
+    const kept = ranked.filter(({ l }, i) => {
+      const side = Math.round(bearing(start, net.list[l.ids[1]].point) / 45) % 8;
+      sides.set(side, (sides.get(side) ?? 0) + 1);
+      return i < 12 || sides.get(side) <= 5;
+    });
+    for (const { l } of kept) {
+      const { track, via } = join(net, l);
+      const r = finish(pruneSpurs(track, via === undefined ? [] : [via]));
+      if (r.err <= TOLERANCE && shown.every((o) => overlap(r.track.coords, o) < 0.65)) out.push(fresh(r));
+    }
+    return out;
   }
 
   // Chaque stratégie rend une fonction (numéro d'essai) -> tracé ajusté.
@@ -318,9 +392,10 @@ export async function planRoutes(req, api, { onProgress = () => {}, rng = Math.r
   }
 
   // --- Recherche ---
-  const found = [];
   const errors = [];
-  const pool = req.relief === 'any' && !parks.length ? WANTED + 1 : WANTED + 2; // plus de choix si le relief ou la nature comptent
+  // Plus de choix si le relief ou la nature comptent, moins s'il reste peu de calculs pour cette minute.
+  const pool = (api.room?.() ?? MAX_CALLS) < MAX_CALLS ? WANTED
+    : req.relief === 'any' && !parks.length ? WANTED + 1 : WANTED + 2;
   let next = 0;
 
   const fresh = (r) => {
@@ -338,14 +413,31 @@ export async function planRoutes(req, api, { onProgress = () => {}, rng = Math.r
       try {
         const r = await strategies[req.mode](i);
         if (r && r.track.coords.length > 1) found.push(fresh(r));
+        if (done()) return stop.abort();
       } catch (e) {
+        if (e.kind === 'stopped') return;
         if (!(e instanceof RouteError) || ['key', 'quota', 'offline'].includes(e.kind)) throw e;
         errors.push(e);
       }
       onProgress(choose(found, WANTED).list.length);
     }
   }
-  const settled = await Promise.allSettled([worker(), worker(), worker()]);
+  let net = memo.net;
+  if (req.mode === 'boucle' && api.table && req.km <= NET_MAX_KM && (!req.via || dist(start, req.via) < 0.24 * target)) {
+    // D'abord les tronçons déjà là, puis de nouveaux si les boucles possibles sont épuisées.
+    for (let i = 0; i < 2 && choose(found, WANTED).good < WANTED; i++) {
+      try {
+        if (i || !net) net = await download();
+      } catch (e) {
+        if (!(e instanceof RouteError) || ['key', 'quota', 'offline'].includes(e.kind)) throw e;
+        break; // service de distances en panne : les autres méthodes prennent le relais
+      }
+      found.push(...assemble(net));
+      onProgress(choose(found, WANTED).list.length);
+    }
+  }
+  const settled = choose(found, WANTED).good >= WANTED ? []
+    : await Promise.allSettled([worker(), worker(), worker()]);
   const { list } = choose(found, WANTED);
   if (!list.length) {
     const fail = settled.find((s) => s.status === 'rejected');
@@ -362,9 +454,13 @@ export async function planRoutes(req, api, { onProgress = () => {}, rng = Math.r
   if (list.length < WANTED && !(req.mode === 'arrivee' && list[0].d > target * (1 + TOLERANCE)))
     notes.push('Peu de chemins autour de ce départ : je n’ai pas trouvé 3 parcours différents à la bonne distance.');
 
+  const spare = found.filter((r) => !list.includes(r) && r.err <= TOLERANCE &&
+    list.every((o) => overlap(r.track.coords, o.track.coords) < 0.75));
+
   return {
     calls,
     notes,
+    memo: { spare: net ? [] : spare, net, shown: [...shown, ...list.map((r) => r.track.coords)] },
     routes: list.map((r) => ({
       mode: req.mode,
       activity: req.activity,
@@ -464,7 +560,7 @@ function score(r, mix, turns, up, req, act) {
 export function choose(found, wanted) {
   const list = [];
   const ranked = [...found].sort((a, b) => (a.err > TOLERANCE) - (b.err > TOLERANCE) || a.cost - b.cost);
-  for (const [limit, strict] of [[0.5, true], [0.75, true], [0.5, false], [0.75, false]]) {
+  for (const [limit, strict] of [[0.3, true], [0.5, true], [0.75, true], [0.5, false], [0.75, false]]) {
     for (const r of ranked) {
       if (list.length >= wanted) break;
       if (strict && r.err > TOLERANCE) continue;

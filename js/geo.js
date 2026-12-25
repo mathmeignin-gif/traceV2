@@ -49,7 +49,7 @@ export function cumulative(coords) {
 }
 
 const lerp = (a, b, t) => a.map((v, i) => v + ((b[i] ?? v) - v) * t);
-const samePoint = (a, b) => Math.abs(a[0] - b[0]) < 2e-6 && Math.abs(a[1] - b[1]) < 2e-6;
+export const samePoint = (a, b) => Math.abs(a[0] - b[0]) < 2e-6 && Math.abs(a[1] - b[1]) < 2e-6;
 
 // Un « tracé » = { coords, seg: { nom: [valeur par segment] } }.
 

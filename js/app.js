@@ -4,6 +4,7 @@ import { createMap } from './map.js';
 import { createTracker, keepAwake } from './live.js';
 import { settings, saveSettings, put, remove, all } from './store.js';
 import { toGpx } from './gpx.js';
+import { dist } from './geo.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -62,8 +63,29 @@ function banner(html, alert = false) {
 
 const api = createClient({
   getKey: () => settings.key,
-  onWait: (s) => { const el = $('#progress'); if (el) el.textContent = `Le service me demande de patienter ${s} s…`; },
+  onWait: (s) => countdown(s),
+  history: {
+    load: () => { try { return JSON.parse(localStorage.getItem('trace-appels')) ?? []; } catch { return []; } },
+    save: (list) => { try { localStorage.setItem('trace-appels', JSON.stringify(list)); } catch { /* stockage plein */ } },
+  },
 });
+
+// Ce que la dernière recherche a laissé d'utile si on touche « Autres ».
+let last = {};
+
+// Compte à rebours affiché quand la limite de calculs par minute est atteinte.
+let countdownTimer;
+function countdown(seconds) {
+  const until = Date.now() + seconds * 1000;
+  clearInterval(countdownTimer);
+  const show = () => {
+    const left = Math.ceil((until - Date.now()) / 1000);
+    if (left <= 0) clearInterval(countdownTimer);
+    paintSearch(left > 0 ? `Limite du service gratuit atteinte : je reprends dans ${left} s` : 'Je reprends la recherche');
+  };
+  show();
+  countdownTimer = setInterval(show, 1000);
+}
 
 // Les parcs d'un secteur changent rarement et le service met parfois 10 s à répondre : on les garde 60 jours.
 const askParks = api.parks;
@@ -198,7 +220,8 @@ function renderPlan() {
     <div class="tiles three" role="radiogroup" aria-label="Relief" style="margin-top:8px">
     ${tile('relief', 'any', form.relief, 'Tout relief')}${tile('relief', 'flat', form.relief, 'Plutôt plat')}${tile('relief', 'hilly', form.relief, 'Vallonné')}</div></div>
 
-  <div class="sticky"><button class="main" id="find" data-act="find">Trouver mes parcours</button><p class="hint" id="progress" role="status" hidden></p></div>`;
+  <div class="sticky"><button class="main" data-act="find" data-busy="Je cherche…">Trouver mes parcours</button><p class="hint progress" role="status" hidden></p></div>`;
+  paintSearch();
   el.scrollTop = top;
 }
 
@@ -212,6 +235,18 @@ function setKm(v, rewrite = true) {
 const kmStep = () => (form.km < 10 ? 0.5 : form.km < 30 ? 1 : 5);
 
 let searching = false;
+let progressText = '';
+// L'état de la recherche s'affiche sur l'écran de création comme sur celui des résultats.
+function paintSearch(text = progressText) {
+  progressText = text;
+  for (const b of $$('[data-act=find]')) {
+    b.dataset.idle ??= b.innerHTML;
+    b.disabled = searching;
+    b.innerHTML = searching ? `${icon('refresh', 'spin')}${b.dataset.busy}` : b.dataset.idle;
+  }
+  for (const p of $$('.progress')) { p.hidden = !searching; p.textContent = text; }
+}
+
 async function find() {
   if (searching) return;
   if (!settings.key) return openWelcome();
@@ -224,16 +259,14 @@ async function find() {
 
   searching = true;
   hideToast();
-  const btn = $('#find');
-  const label = btn.innerHTML;
-  btn.disabled = true;
-  btn.innerHTML = `${icon('refresh', 'spin')}Je cherche…`;
-  const p = $('#progress');
-  if (p) { p.hidden = false; p.textContent = 'Calcul des premiers parcours'; }
+  paintSearch('Calcul des premiers parcours');
   try {
-    const { routes, notes } = await planRoutes({ ...form, km: form.km }, api, {
-      onProgress: (n, step) => { if (p) p.textContent = step === 'parks' ? 'Je repère les parcs autour du départ' : n ? `${n} parcours sur 3` : 'Calcul des premiers parcours'; },
+    const same = JSON.stringify([form.end, form.via, form.activity, form.mode, form.km, form.nature, form.quiet, form.relief]);
+    const { routes, notes, memo } = await planRoutes({ ...form, km: form.km }, api, {
+      memo: last.same === same && dist(last.start, form.start) < 50 ? last.memo : {}, // le GPS bouge un peu
+      onProgress: (n, step) => paintSearch(step === 'parks' ? 'Je repère les parcs autour du départ' : n ? `${n} parcours sur 3` : 'Calcul des premiers parcours'),
     });
+    last = { same, memo, start: form.start };
     const stamp = Date.now();
     routes.forEach((r, i) => { r.id = `${stamp}-${i}`; r.date = stamp; r.startName = form.startName; });
     results = { routes, notes, selected: 0 };
@@ -249,8 +282,8 @@ async function find() {
     toast(msg, 7000);
   } finally {
     searching = false;
-    if (btn.isConnected) { btn.disabled = false; btn.innerHTML = label; }
-    if (p?.isConnected) p.hidden = true;
+    clearInterval(countdownTimer);
+    paintSearch('');
   }
 }
 
@@ -289,7 +322,8 @@ function renderResults() {
   $('#view-results').innerHTML = `
   <div class="head"><button class="icon-btn" data-act="back" aria-label="Retour">${icon('chevron-left')}</button>
     <div><h1>${saved ? 'Mon parcours' : routes.length > 1 ? `${routes.length} parcours` : '1 parcours'}</h1><p class="hint">${ACTIVITIES[first.activity].name} · ${MODES[first.mode]}${saved ? '' : ` · ${num(first.targetKm)} km`}</p></div>
-    ${saved ? '' : `<button class="plain" id="find" data-act="find">${icon('refresh')}Autres</button>`}</div>
+    ${saved ? '' : `<button class="plain" data-act="find" data-busy="Autres">${icon('refresh')}Autres</button>`}</div>
+  <p class="note progress" role="status" hidden></p>
   ${notes.map((n) => `<p class="note">${esc(n)}</p>`).join('')}
   ${routes.map((r, i) => `<article class="card ${i === selected ? 'on' : ''}">
     <button class="open" data-select="${i}" aria-expanded="${i === selected}"><h3>${esc(title(r))}</h3>${figures(r)}</button>
@@ -298,6 +332,7 @@ function renderResults() {
       <button class="plain" data-act="gpx">${icon('export-variant')}GPX</button>
       <button class="plain" data-act="fav" aria-pressed="${favorites.has(r.id)}" aria-label="${favorites.has(r.id) ? 'Retirer des favoris' : 'Ajouter aux favoris'}">${icon(favorites.has(r.id) ? 'star' : 'star-outline')}</button></div></div>` : ''}
   </article>`).join('')}`;
+  paintSearch();
 }
 
 function drawResults(fit) {

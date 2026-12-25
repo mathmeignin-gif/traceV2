@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { readFileSync, mkdirSync } from 'node:fs';
-import { mockDirections } from './mock-ors.mjs';
+import { mockDirections, mockTable } from './mock-ors.mjs';
 import { sample, moveTo } from '../js/geo.js';
 const { chromium, devices: { 'iPhone 13': { defaultBrowserType, ...iphone } } } = createRequire(import.meta.url)('playwright');
 
@@ -17,6 +17,7 @@ await new Promise((r) => server.stdout.once('data', r));
 const START = { longitude: 2.3488, latitude: 48.8534, accuracy: 8 };
 const TILE = '<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"><rect width="256" height="256" fill="#eef0ea"/><path d="M0 70H256M0 190H256M80 0V256M200 0V256" stroke="#fff" stroke-width="9"/><path d="M95 85h90v90H95z" fill="#cfe3c0"/><path d="M0 235Q128 205 256 240" stroke="#a9cbe0" stroke-width="12" fill="none"/></svg>';
 const sent = [];
+let busy = false;
 // Des parcs simulés tout autour du départ.
 const PARKS = [900, 1500, 2100].flatMap((r) => Array.from({ length: 12 }, (_, i) => moveTo([START.longitude, START.latitude], i * 30, r).map((v) => +v.toFixed(5))));
 
@@ -48,6 +49,8 @@ async function open(browser, opts = {}) {
       return r.fulfill({ headers: cors, json: { features: [{ geometry: { coordinates: [2.3628, 48.8648] }, properties: { name: 'Place <b>République</b>', label: 'Place de la République, Paris, France' } }] } });
     if (u.pathname === '/openpoiservice/v0/pois')
       return r.fulfill({ headers: cors, json: { features: PARKS.map((c, i) => ({ geometry: { coordinates: c }, properties: { osm_type: 2, category_ids: { 280: {} }, osm_tags: { name: `Parc <i>${i}</i>` } } })) } });
+    if (busy) return r.fulfill({ status: 429, headers: cors, json: { error: 'Rate Limit Exceeded' } });
+    if (u.pathname.startsWith('/openrouteservice/v2/matrix/')) return r.fulfill({ headers: cors, json: mockTable(q.postDataJSON()) });
     const profile = u.pathname.match(/^\/openrouteservice\/v2\/directions\/([^/]+)\/geojson$/)?.[1];
     assert.ok(profile, u.pathname);
     const body = q.postDataJSON();
@@ -138,6 +141,14 @@ try {
   await page.locator('[data-select="1"]').click();
   assert.equal(await page.locator('.card.on').count(), 1);
 
+  say('autres parcours, sans nouvel appel');
+  const before = await page.locator('.card').allTextContents();
+  const calls = sent.length;
+  await page.getByRole('button', { name: 'Autres' }).click();
+  await page.waitForFunction((old) => document.querySelector('.card').textContent !== old, before[0], { timeout: 8000 });
+  assert.equal(await page.locator('.card').count(), 3);
+  assert.equal(sent.length, calls, 'les tronçons déjà là suffisent');
+
   say('favori et GPX');
   await page.getByRole('button', { name: 'Ajouter aux favoris' }).click();
   await page.getByRole('button', { name: 'Retirer des favoris' }).waitFor();
@@ -200,6 +211,22 @@ try {
   assert.ok((await redOnMap(page)) > 0.004, 'tracé invisible en sombre');
   await shot('10-resultats-sombre');
   assert.deepEqual(problems, []);
+
+  say('attente visible quand la limite du service est atteinte');
+  busy = true; // le service répond « trop de demandes » tant que busy est vrai
+  const waiting = page.locator('#view-results .progress', { hasText: /je reprends dans \d+ s/ });
+  for (let i = 0; i < 4 && !(await waiting.isVisible()); i++) {
+    await page.getByRole('button', { name: 'Autres' }).click();
+    await page.waitForTimeout(1200);
+  }
+  assert.ok(await waiting.isVisible(), 'l’attente est annoncée');
+  assert.ok(await page.getByRole('button', { name: 'Autres' }).isDisabled());
+  await shot('10b-attente');
+  await noOverflow('attente');
+  busy = false;
+  await page.locator('#view-results .progress').waitFor({ state: 'hidden', timeout: 40000 });
+  assert.ok(await page.getByRole('button', { name: 'Autres' }).isEnabled());
+  assert.ok(problems.length && problems.every((m) => m.includes('429')), problems.join()); // refus simulés
   await ctx.close();
 
   say('petit écran et écran large');

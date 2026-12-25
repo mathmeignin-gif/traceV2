@@ -75,6 +75,7 @@ test('nature : les boucles sont attirées par les parcs, pas par les places', as
   assert.deepEqual((await go(false)).routes.flatMap((r) => r.parks), []);
   const closed = async (url, init) => {
     const c = JSON.parse(init.body).coordinates;
+    if (!c) return mockFetch(url, init);
     const i = c.findIndex((p) => p[0] === 2.37 && p[1] === 48.865);
     return i < 0 ? mockFetch(url, init) : { ok: false, status: 404, text: async () => JSON.stringify({ error: { code: 2009, message: `Unable to find a route between points ${i} (${c[i - 1].join(' ')}) and ${i + 1} (${c[i].join(' ')})` } }) };
   };
@@ -117,6 +118,75 @@ test('le limiteur ne dépasse jamais 38 appels par minute', async () => {
     fetchFn: async () => { log.push(t); return { ok: true, json: async () => ({ features: [{ geometry: { coordinates: [[0, 0], [0, 1]] }, properties: {} }] }) }; } });
   for (let i = 0; i < 100; i++) await api.directions('foot-walking', {});
   for (const a of log) assert.ok(log.filter((b) => b >= a && b < a + 60000).length <= 38);
+});
+
+// Horloge simulée : chaque calcul prend 0,4 s, les attentes sont comptées sans être vécues.
+function clocked(opts = {}) {
+  let t = 1e6;
+  const timers = [];
+  const turn = () => new Promise((r) => setImmediate(r));
+  let running = false;
+  async function run() {
+    if (running) return;
+    running = true;
+    for (;;) {
+      for (let k = 0; k < 3; k++) await turn();
+      if (!timers.length) break;
+      timers.sort((a, b) => a.at - b.at);
+      const { at, ok } = timers.shift();
+      t = Math.max(t, at);
+      ok();
+    }
+    running = false;
+  }
+  const wait = (ms) => new Promise((ok) => { timers.push({ at: t + ms, ok }); run(); });
+  const waits = [];
+  const api = createClient({ getKey: () => 'k', now: () => t, wait, onWait: (s) => waits.push(s),
+    fetchFn: async (...a) => { await wait(400); return (opts.fetchFn ?? mockFetch)(...a); }, history: opts.history });
+  return { api, waits, time: () => t };
+}
+
+test('recherches enchaînées : pas d’attente si 3 bons parcours sont déjà prêts', async () => {
+  let slow = 0;
+  for (let s = 1; s <= 12; s++) {
+    const { api, time } = clocked();
+    for (let n = 0; n < 2; n++) {
+      const from = time();
+      const { routes } = await planRoutes({ ...base, nature: false }, api, { rng: seeded(s * 100 + n) });
+      assert.equal(routes.length, 3);
+      assert.ok(routes.every((r) => !r.offTarget));
+      if (time() - from > 15_000) slow++;
+    }
+  }
+  assert.ok(slow <= 1, `${slow} recherches ralenties sur 24`);
+});
+
+test('« Autres » propose des parcours nouveaux presque sans appel', async () => {
+  const first = await planRoutes(base, client(), { rng: seeded(3) });
+  const second = await planRoutes(base, client(), { rng: seeded(4), memo: first.memo });
+  assert.equal(second.routes.length, 3);
+  for (const r of second.routes) for (const o of first.routes) assert.ok(overlap(r.coords, o.coords) < 0.7, 'déjà montré');
+  assert.ok(first.calls <= 6 && second.calls <= 3, `${first.calls} puis ${second.calls} appels`);
+});
+
+test('une recherche terminée libère les demandes en attente', async () => {
+  const { api, time } = clocked();
+  for (let i = 0; i < 38; i++) await api.directions('foot-walking', { coordinates: [start, [2.36, 48.86]], options: {} });
+  assert.equal(api.room(), 0);
+  const stop = new AbortController();
+  const before = time();
+  const waiting = api.directions('foot-walking', { coordinates: [start, [2.36, 48.86]], options: {} }, stop.signal);
+  stop.abort();
+  await assert.rejects(waiting, (e) => e.kind === 'stopped');
+  assert.ok(time() - before < 1000);
+});
+
+test('les calculs déjà faits sont comptés après un redémarrage de l’appli', async () => {
+  let saved = [];
+  const history = { load: () => saved, save: (l) => { saved = [...l]; } };
+  const first = clocked({ history });
+  for (let i = 0; i < 30; i++) await first.api.directions('foot-walking', { coordinates: [start, [2.36, 48.86]], options: {} });
+  assert.equal(clocked({ history: { load: () => saved.map(() => 1e6 - 1000), save() {} } }).api.room(), 8);
 });
 
 test('géométrie : culs-de-sac, coupe, retour, projection, dénivelé', () => {

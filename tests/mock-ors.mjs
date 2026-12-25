@@ -77,8 +77,8 @@ export function mockDirections(profile, body) {
     const center = moveTo(pts[0], dir, r);
     pts = [pts[0], ...Array.from({ length: rt.points - 1 }, (_, k) => moveTo(center, dir + 180 + (360 * (k + 1)) / rt.points, r)), pts[0]];
   }
-  const crow = pathLength(pts);
-  const net = network(crow < 28000 ? 120 : crow < 60000 ? 350 : 900);
+  const longest = Math.max(...pts.slice(1).map((p, i) => dist(p, pts[i]))); // réseau plus grossier pour les longues étapes
+  const net = network(longest < 9000 ? 120 : longest < 18000 ? 350 : 900);
   const snaps = pts.map(net.snap);
   const bad = snaps.findIndex((s) => !s);
   if (bad >= 0) return fail(404, 2010, `Could not find routable point within a radius of 350.0 meters of specified coordinate ${bad}`);
@@ -107,9 +107,16 @@ export function mockDirections(profile, body) {
   };
 }
 
+// Table de distances approchée : l'écart avec le vrai tracé oblige le moteur à se corriger.
+export function mockTable({ locations }) {
+  const distances = locations.map((a, i) => locations.map((b, j) => (i === j ? 0 : dist(a, b) * (1.2 + 0.08 * hash(i, j, 9)))));
+  return { distances, destinations: locations.map((location) => ({ location, snapped_distance: 20 })) };
+}
+
 // À utiliser à la place de fetch dans les tests.
 export const mockFetch = async (url, init) => {
   if (url.includes('/openpoiservice/')) return { ok: true, status: 200, json: async () => ({ features: [] }) };
+  if (url.includes('/v2/matrix/')) return { ok: true, status: 200, json: async () => mockTable(JSON.parse(init.body)) };
   const profile = url.match(/directions\/([^/]+)\//)?.[1];
   const { status, json } = mockDirections(profile, JSON.parse(init.body));
   return { ok: status === 200, status, json: async () => json, text: async () => JSON.stringify(json) };
