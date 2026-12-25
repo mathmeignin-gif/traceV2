@@ -1,0 +1,129 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { planRoutes, ACTIVITIES, choose } from '../js/engine.js';
+import { createClient, RouteError } from '../js/ors.js';
+import { pathLength, dist, pruneSpurs, cutAt, mirror, project, cumulative, overlap, climb } from '../js/geo.js';
+import { toGpx } from '../js/gpx.js';
+import { mockFetch } from './mock-ors.mjs';
+
+const start = [2.3488, 48.8534];
+const seeded = (s) => () => { s = (s * 16807) % 2147483647; return s / 2147483647; };
+const client = (fetchFn = mockFetch) => createClient({ getKey: () => 'k', fetchFn, wait: async () => {}, now: (() => { let t = 0; return () => (t += 5000); })() });
+const base = { start, activity: 'course', mode: 'boucle', km: 10, nature: true, quiet: true, relief: 'any' };
+const plan = (req, s = 42, fetchFn) => planRoutes({ ...base, ...req }, client(fetchFn), { rng: seeded(s) });
+
+const cases = [];
+for (const mode of ['boucle', 'retour', 'surprise']) {
+  cases.push([mode, 'marche', 5], [mode, 'course', 10], [mode, 'course', 21.1], [mode, 'rando', 16], [mode, 'vtt', 30], [mode, 'route', 80]);
+}
+cases.push(['boucle', 'route', 130]);
+
+for (const [mode, activity, km] of cases) {
+  test(`${mode} ${activity} ${km} km : 3 parcours différents à 5 % près`, async () => {
+    const { routes, calls } = await plan({ mode, activity, km });
+    assert.equal(routes.length, 3);
+    assert.ok(calls <= 30, `${calls} appels`);
+    for (const r of routes) {
+      assert.ok(Math.abs(pathLength(r.coords) - km * 1000) <= km * 1000 * 0.052, `${r.distance} m`);
+      assert.ok(dist(r.coords[0], start) < 1500);
+      if (mode !== 'surprise') assert.ok(dist(r.coords[0], r.coords.at(-1)) < 5, 'revient au départ');
+    }
+    for (let a = 0; a < 3; a++) for (let b = 0; b < a; b++) assert.ok(overlap(routes[a].coords, routes[b].coords) < 0.75);
+  });
+}
+
+const nearest = (r, p) => project(r.coords, cumulative(r.coords), p).off;
+
+test('arrivée choisie : va bien à l’arrivée avec la distance demandée', async () => {
+  const end = [2.38, 48.87];
+  for (const km of [5, 8, 15]) {
+    const { routes } = await plan({ mode: 'arrivee', km, end });
+    assert.equal(routes.length, 3, `${km} km`);
+    for (const r of routes) {
+      assert.ok(Math.abs(r.distance - km * 1000) <= km * 52, `${km} km -> ${r.distance}`);
+      assert.ok(dist(r.coords.at(-1), end) < 200);
+    }
+  }
+});
+
+test('arrivée trop loin : le plus court est donné avec une explication', async () => {
+  const { routes, notes } = await plan({ mode: 'arrivee', km: 3, end: [2.45, 48.9] });
+  assert.equal(routes.length, 1);
+  assert.match(notes[0], /impossible de faire plus court/);
+});
+
+for (const mode of ['boucle', 'retour', 'surprise', 'arrivee']) {
+  test(`passage obligé respecté : ${mode}`, async () => {
+    const via = [2.362, 48.861];
+    const { routes } = await plan({ mode, km: 10, via, end: [2.38, 48.87] });
+    assert.ok(routes.length >= 2, `${routes.length} parcours`);
+    for (const r of routes) {
+      assert.ok(nearest(r, via) < 160, `${nearest(r, via)} m du lieu`);
+      assert.ok(Math.abs(r.distance - 10000) <= 520, `${r.distance} m`);
+    }
+  });
+}
+
+test('passage trop loin : message clair', async () => {
+  await assert.rejects(plan({ mode: 'retour', km: 5, via: [2.45, 48.9] }), /trop loin/);
+});
+
+test('si le service refuse les préférences fines, la recherche aboutit quand même', async () => {
+  const picky = async (url, init) => JSON.parse(init.body).options.profile_params
+    ? { ok: false, status: 400, text: async () => '{"error":{"code":2003,"message":"weightings"}}' }
+    : mockFetch(url, init);
+  assert.equal((await plan({}, 42, picky)).routes.length, 3);
+});
+
+test('si les boucles automatiques sont refusées, elles sont construites par étapes', async () => {
+  const noRt = async (url, init) => JSON.parse(init.body).options.round_trip
+    ? { ok: false, status: 400, text: async () => '{"error":{"code":2018,"message":"round_trip"}}' }
+    : mockFetch(url, init);
+  assert.equal((await plan({}, 42, noRt)).routes.length, 3);
+});
+
+test('clé refusée, quota et panne réseau donnent la bonne erreur', async () => {
+  const reply = (status, text = '') => async () => ({ ok: false, status, text: async () => text });
+  await assert.rejects(plan({}, 1, reply(401)), (e) => e instanceof RouteError && e.kind === 'key');
+  await assert.rejects(plan({}, 1, reply(403, '{"error":"Quota exceeded"}')), (e) => e.kind === 'quota');
+  await assert.rejects(plan({}, 1, reply(429)), (e) => e.kind === 'quota');
+  await assert.rejects(plan({}, 1, async () => { throw new TypeError('x'); }), (e) => e.kind === 'offline');
+});
+
+test('le limiteur ne dépasse jamais 38 appels par minute', async () => {
+  let t = 0;
+  const log = [];
+  const api = createClient({ getKey: () => 'k', now: () => t, wait: async (ms) => { t += ms; },
+    fetchFn: async () => { log.push(t); return { ok: true, json: async () => ({ features: [{ geometry: { coordinates: [[0, 0], [0, 1]] }, properties: {} }] }) }; } });
+  for (let i = 0; i < 100; i++) await api.directions('foot-walking', {});
+  for (const a of log) assert.ok(log.filter((b) => b >= a && b < a + 60000).length <= 38);
+});
+
+test('géométrie : culs-de-sac, coupe, retour, projection, dénivelé', () => {
+  const line = (n) => Array.from({ length: n }, (_, i) => [i / 1000, 0, i]);
+  const spur = { coords: [[0, 0], [0.001, 0], [0.001, 0.001], [0.001, 0.002], [0.001, 0.001], [0.001, 0], [0.002, 0]], seg: { way: [1, 2, 2, 2, 2, 3] } };
+  assert.deepEqual(pruneSpurs(spur), { coords: [[0, 0], [0.001, 0], [0.002, 0]], seg: { way: [1, 3] } });
+  assert.equal(pruneSpurs(spur, [3]).coords.length, 7, 'le lieu demandé est conservé');
+  const cut = cutAt({ coords: line(20), seg: { way: Array(19).fill(4) } }, 1000);
+  assert.ok(Math.abs(pathLength(cut.coords) - 1000) < 0.01);
+  assert.equal(cut.seg.way.length, cut.coords.length - 1);
+  const back = mirror(cut);
+  assert.ok(Math.abs(pathLength(back.coords) - 2000) < 0.02);
+  assert.equal(back.seg.way.length, back.coords.length - 1);
+  const p = project(line(20), cumulative(line(20)), [0.0055, 0.0001]);
+  assert.ok(Math.abs(p.at - 611.6) < 1 && Math.abs(p.off - 11.05) < 0.2);
+  const hill = [...line(101), ...line(101).reverse().map(([x, , z]) => [0.2 - x, 0, z]).slice(1)];
+  const c = climb(hill);
+  assert.ok(Math.abs(c.up - 100) <= 3 && Math.abs(c.down - 100) <= 3, JSON.stringify(c));
+});
+
+test('GPX valide et nom protégé', () => {
+  const xml = toGpx({ activity: 'course', coords: [[2, 48, 100], [2.1, 48.1, 101]] }, 'Boucle <test> & co');
+  assert.match(xml, /<trkpt lat="48" lon="2"><ele>100<\/ele>/);
+  assert.match(xml, /Boucle &lt;test&gt; &amp; co/);
+});
+
+test('toutes les activités ont un profil du service', () => {
+  for (const a of Object.values(ACTIVITIES)) assert.match(a.profile, /^(foot-(walking|hiking)|cycling-(road|mountain))$/);
+  assert.deepEqual(choose([], 3).list, []);
+});
