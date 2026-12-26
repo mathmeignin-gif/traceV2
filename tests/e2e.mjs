@@ -229,6 +229,58 @@ try {
   assert.ok(problems.length && problems.every((m) => m.includes('429')), problems.join()); // refus simulés
   await ctx.close();
 
+  // Fausse puce GPS : `slow` = pas de point précis, `denied` = refus, sinon position exacte.
+  const chip = (mode) => {
+    const pos = (accuracy) => ({ coords: { longitude: 2.3488, latitude: 48.8534, accuracy }, timestamp: Date.now() });
+    window.gpsMode = mode;
+    const answer = (ok, no, high) => setTimeout(() => {
+      if (window.gpsMode === 'denied') no({ code: 1 });
+      else if (window.gpsMode === 'slow') { if (high) no({ code: 2 }); else ok(pos(900)); } else ok(pos(8));
+    }, 300);
+    Object.defineProperty(navigator, 'geolocation', { value: {
+      getCurrentPosition: (ok, no, o) => answer(ok, no, o?.enableHighAccuracy),
+      watchPosition: (ok, no, o) => { answer(ok, no, o?.enableHighAccuracy); return 1; }, clearWatch() {} } });
+  };
+  // Réglages laissés par l'ancienne version : un départ choisi à la main, gardé pour toujours.
+  const oldSettings = () => { if (!localStorage.getItem('trace')) localStorage.setItem('trace', JSON.stringify({ key: 'bonne-cle', form: { gps: false, start: [2.29, 48.86], startName: 'Point sur la carte', km: 10 } })); };
+  const phone = async (mode) => {
+    const o = (current = await open(browser, { permissions: [] }));
+    await o.page.addInitScript(oldSettings);
+    await o.page.addInitScript(chip, mode);
+    await o.page.goto(URL_);
+    return { ...o, startRow: o.page.locator('.pick', { hasText: 'Départ' }) };
+  };
+
+  say('position : un ancien départ choisi à la main ne la remplace plus');
+  const a = await phone('ok');
+  await a.startRow.getByText('Ma position').waitFor({ timeout: 4000 });
+  await a.startRow.click();
+  await a.page.getByText('Choisir sur la carte').click();
+  await a.page.locator('#map').click({ position: { x: 200, y: 430 } });
+  await a.startRow.getByText('Point sur la carte').waitFor();
+  await a.page.locator('#btn-locate').click();
+  await a.startRow.getByText('Ma position').waitFor({ timeout: 4000 });
+  assert.deepEqual(a.problems, []);
+  await a.ctx.close();
+
+  say('position : GPS lent en intérieur');
+  const b = await phone('slow');
+  await b.page.locator('#banner', { hasText: 'Je cherche ta position' }).waitFor();
+  await b.startRow.getByText('Ma position').waitFor({ timeout: 4000 });
+  await b.page.getByText(/Position approximative, à 900 m près/).waitFor({ timeout: 12000 });
+  await b.page.locator('#banner').waitFor({ state: 'hidden' });
+  await b.ctx.close();
+
+  say('position refusée, puis autorisée dans les réglages');
+  const c = await phone('denied');
+  await c.page.getByText(/refuse de donner ta position.*code 1/).waitFor();
+  await c.startRow.getByText('Point sur la carte').waitFor();
+  if (shots) { await c.page.waitForTimeout(400); await c.page.screenshot({ path: `${shots}/13-position-refusee.png` }); }
+  await c.page.evaluate(() => { window.gpsMode = 'ok'; document.dispatchEvent(new Event('visibilitychange')); });
+  await c.startRow.getByText('Ma position').waitFor({ timeout: 4000 });
+  assert.deepEqual(c.problems, []);
+  await c.ctx.close();
+
   say('petit écran et écran large');
   for (const [name, viewport] of [['11-iphone-se', { width: 320, height: 568 }], ['12-paysage', { width: 844, height: 390 }]]) {
     const o = (current = await open(browser, { viewport }));

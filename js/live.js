@@ -64,3 +64,38 @@ export function keepAwake() {
     stop() { stopped = true; document.removeEventListener('visibilitychange', ask); lock?.release().catch(() => {}); },
   };
 }
+
+// Trouve la position. Une réponse approchée arrive vite (antennes, Wi-Fi), le GPS l'affine ensuite.
+// Un échec passager ne suffit pas à abandonner : en intérieur, le premier point peut prendre 20 s.
+export function findPosition({ geo = navigator.geolocation, onFix = () => {}, patience = 25_000, settle = 7_000 } = {}) {
+  return new Promise((ok, no) => {
+    let best = null;
+    let code = 3;
+    let watch;
+    let soon;
+    let over = false;
+    const end = () => {
+      if (over) return;
+      over = true;
+      clearTimeout(limit);
+      clearTimeout(soon);
+      if (watch !== undefined) geo.clearWatch(watch);
+      if (best) ok(best); else no({ code });
+    };
+    const limit = setTimeout(end, patience);
+    const fix = (pos) => {
+      if (over || (best && pos.coords.accuracy > best.coords.accuracy)) return;
+      best = pos;
+      onFix(pos);
+      if (pos.coords.accuracy <= 50) end();
+      else soon ??= setTimeout(end, settle);
+    };
+    const fail = (e) => {
+      code = e.code;
+      if (e.code === 1) end(); // refus : inutile d'insister
+    };
+    watch = geo.watchPosition(fix, fail, { enableHighAccuracy: true, maximumAge: 10_000, timeout: patience });
+    if (over) geo.clearWatch(watch);
+    else geo.getCurrentPosition(fix, fail, { enableHighAccuracy: false, maximumAge: 60_000, timeout: patience });
+  });
+}

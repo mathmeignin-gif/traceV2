@@ -1,7 +1,7 @@
 import { ACTIVITIES, MODES, planRoutes } from './engine.js';
 import { createClient } from './ors.js';
 import { createMap } from './map.js';
-import { createTracker, keepAwake } from './live.js';
+import { createTracker, findPosition, keepAwake } from './live.js';
 import { settings, saveSettings, put, remove, all } from './store.js';
 import { toGpx } from './gpx.js';
 import { dist } from './geo.js';
@@ -30,6 +30,9 @@ const form = {
   start: null, startName: '', gps: true, end: null, endName: '', via: null, viaName: '',
   ...settings.form,
 };
+// À chaque ouverture, le départ est la position actuelle. Le dernier départ ne sert que si elle est introuvable.
+if (form.start && !settings.lastStart) saveSettings({ lastStart: { point: form.start, name: form.startName } });
+Object.assign(form, { start: null, startName: '', gps: true });
 let here = null; // dernière position GPS
 let results = null; // { routes, notes, selected, saved }
 let outing = null; // sortie en cours
@@ -106,8 +109,8 @@ const map = createMap($('#map'), {
 });
 
 function saveForm() {
-  const { start, startName, ...rest } = form;
-  saveSettings({ form: form.gps ? { ...rest, gps: true } : { ...rest, start, startName, gps: false } });
+  const { start, startName, gps, ...rest } = form;
+  saveSettings({ form: rest });
 }
 
 function go(name) {
@@ -117,7 +120,7 @@ function go(name) {
   const tab = name === 'results' ? (results?.saved ? 'saved' : 'plan') : name;
   $$('#nav button').forEach((b) => (b.dataset.go === tab ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current')));
   if (name !== 'live') banner(null);
-  if (name === 'plan') { map.clear(); showPins(); renderPlan(); }
+  if (name === 'plan') { map.clear(); showPins(); renderPlan(); if (!form.start && settings.key) locate(); }
   if (name === 'results') { renderResults(); drawResults(true); }
   if (name === 'saved') renderSaved();
   if (name === 'settings') renderSettings();
@@ -125,23 +128,65 @@ function go(name) {
 }
 
 /* ---------- Position ---------- */
-function locate({ move = true, quiet = false } = {}) {
-  if (!navigator.geolocation) { if (!quiet) toast('La position n’est pas disponible sur cet appareil.'); return Promise.resolve(null); }
-  return new Promise((ok) => {
-    navigator.geolocation.getCurrentPosition((pos) => {
-      here = [pos.coords.longitude, pos.coords.latitude];
-      map.me(here, pos.coords.accuracy);
-      if (form.gps) { form.start = here; form.startName = 'Ma position'; }
-      if (move && view === 'plan') map.show(here);
-      if (view === 'plan') { showPins(); renderPlan(); }
-      ok(here);
-    }, (e) => {
-      if (!quiet) toast(e.code === 1
-        ? 'Position refusée. Autorise-la dans Réglages > Confidentialité > Service de localisation, ou choisis ton départ.'
-        : 'Position introuvable pour l’instant. Tu peux choisir ton départ sur la carte.', 6500);
-      ok(null);
-    }, { enableHighAccuracy: true, timeout: 12000, maximumAge: 15000 });
+const LOOKING = '<span>Je cherche ta position…</span>';
+let locating = null; // recherche de position en cours
+let hereAt = 0;
+
+function paintStart() {
+  const el = $('#view-plan [data-kind=start] strong');
+  if (el) el.textContent = form.start ? form.startName : locating ? 'Je cherche ta position…' : 'Choisir le départ';
+}
+
+// `asStart` : la position redevient le départ, même si un autre avait été choisi.
+function locate({ asStart = false } = {}) {
+  if (!navigator.geolocation) { toast('La position n’est pas disponible sur cet appareil.'); return Promise.resolve(null); }
+  const manual = !form.gps;
+  if (asStart) form.gps = true; // un choix à la main pendant la recherche reprend la main
+  locating ??= search().finally(() => {
+    locating = null;
+    if (view !== 'live' && $('#banner').dataset.html === LOOKING) banner(null);
+    paintStart();
   });
+  paintStart();
+  return locating;
+
+  async function search() {
+    if (view !== 'live' && !picking) banner(LOOKING);
+    let first = true;
+    const onFix = ({ coords }) => {
+      here = [coords.longitude, coords.latitude];
+      hereAt = Date.now();
+      map.me(here, coords.accuracy);
+      if (form.gps) { form.start = here; form.startName = 'Ma position'; }
+      if (view === 'plan') {
+        if (first && !picking) map.show(here);
+        showPins();
+        paintStart();
+      }
+      first = false;
+    };
+    try {
+      const { coords } = await findPosition({ onFix });
+      if (form.gps) saveSettings({ lastStart: { point: here, name: 'Dernière position connue' } });
+      if (coords.accuracy > 150) toast(`Position approximative, à ${Math.round(coords.accuracy)} m près. Réessaie dehors ou déplace le départ.`, 6500);
+      else if (asStart && manual && form.gps) toast('Le départ est de nouveau ta position.');
+      return here;
+    } catch (e) {
+      if (asStart && manual && form.start) form.gps = false;
+      let text = e.code === 1
+        ? 'L’iPhone refuse de donner ta position à Tracé (code 1). Ferme complètement l’appli, rouvre-la et accepte.'
+        : `Position introuvable pour l’instant (code ${e.code}). Réessaie dehors ou choisis ton départ.`;
+      const last = settings.lastStart;
+      if (!form.start && last) {
+        form.start = last.point;
+        form.startName = last.name;
+        text += ' En attendant, j’ai remis ton dernier départ.';
+        if (view === 'plan') { showPins(); map.show(form.start, 14); }
+      }
+      toast(text, 9000);
+      return null;
+    }
+  }
 }
 
 function showPins() {
@@ -153,7 +198,7 @@ function showPins() {
 function setPoint(kind, point, name) {
   form[kind] = point;
   form[`${kind}Name`] = name;
-  if (kind === 'start') form.gps = false;
+  if (kind === 'start') { form.gps = false; saveSettings({ lastStart: { point, name } }); }
   stopPicking();
   saveForm();
   if (view === 'plan') { showPins(); renderPlan(); }
@@ -253,8 +298,8 @@ async function find() {
   if (!navigator.onLine) return toast('Il faut du réseau pour chercher un parcours. Tes favoris restent disponibles.');
   const readKm = parseFloat(($('#km')?.value ?? '').replace(',', '.'));
   if (view === 'plan' && readKm) setKm(readKm);
-  if (!form.start) await locate({ quiet: true });
-  if (!form.start) return toast('Choisis d’abord ton point de départ.');
+  if (form.gps && locating) await locating; // le GPS affine encore
+  if (!form.start && !(await locate())) return;
   if (form.mode === 'arrivee' && !form.end) return toast('Choisis d’abord ton arrivée.');
 
   searching = true;
@@ -474,7 +519,13 @@ function renderSettings() {
   <div class="block"><h2>Clé openrouteservice</h2><div class="stack">
     <p class="hint">${settings.key ? `Une clé est enregistrée sur ce téléphone (elle finit par ${esc(settings.key.slice(-4))}).` : 'Aucune clé enregistrée : la recherche ne marche pas encore.'} <a href="${KEY_URL}" target="_blank" rel="noopener">Gérer mon compte</a></p>
     ${keyField(settings.key ? 'Remplacer la clé' : 'Ma clé')}</div></div>
-  <div class="block"><h2>À savoir</h2><p class="hint">Tes parcours, ta clé et tes réglages restent sur ce téléphone. Seuls les points de ton parcours sont envoyés à openrouteservice pour le calcul, et les zones affichées à OpenStreetMap. Vérifie toujours les panneaux et l’état du chemin sur place.</p></div>`;
+  <div class="block"><h2>À savoir</h2><p class="hint">Tes parcours, ta clé et tes réglages restent sur ce téléphone. Seuls les points de ton parcours sont envoyés à openrouteservice pour le calcul, et les zones affichées à OpenStreetMap. Vérifie toujours les panneaux et l’état du chemin sur place.</p><p class="hint" id="version"></p></div>`;
+  paintVersion();
+}
+
+async function paintVersion() {
+  const name = (await globalThis.caches?.keys().catch(() => []) ?? []).find((k) => /^trace-[0-9a-f]{10}$/.test(k));
+  if (name && $('#version')) $('#version').textContent = `Version ${name.slice(6)}`;
 }
 
 async function saveKey(btn) {
@@ -565,7 +616,7 @@ const actions = {
   'use-gps': async () => {
     const kind = $('#search').dataset.kind;
     $('#search').close();
-    if (kind === 'start') { form.gps = true; if (await locate()) saveForm(); } else {
+    if (kind === 'start') await locate({ asStart: true }); else {
       const p = await locate();
       if (p) setPoint(kind, p, 'Ma position');
     }
@@ -577,7 +628,7 @@ const actions = {
   finish: finishOuting,
   follow: () => { outing.follow = true; if (outing.last) map.show(outing.last, 16); banner(null); },
   'save-key': saveKey,
-  'close-welcome': () => { $('#welcome').close(); locate({ quiet: true }); },
+  'close-welcome': () => { $('#welcome').close(); locate(); },
 };
 
 document.addEventListener('click', async (e) => {
@@ -610,7 +661,7 @@ document.addEventListener('click', async (e) => {
     renderSaved();
   }
 });
-$('#btn-locate').addEventListener('click', () => (outing ? actions.follow() : locate()));
+$('#btn-locate').addEventListener('click', () => (outing ? actions.follow() : locate({ asStart: view === 'plan' })));
 $('#btn-theme').addEventListener('click', toggleTheme);
 document.addEventListener('input', (e) => {
   if (e.target.id === 'km') { const v = parseFloat(e.target.value.replace(',', '.')); if (v >= 1) setKm(v, false); }
@@ -624,7 +675,7 @@ document.addEventListener('keydown', (e) => { if (e.key === 'Enter' && ['km', 'q
 applyTheme();
 all('favoris').then((l) => { favorites = new Set(l.map((r) => r.id)); }).catch(() => {});
 go('plan');
-if (form.start) map.show(form.start, 14);
+if (settings.lastStart) map.show(settings.lastStart.point, 14);
 
 async function boot() {
   const a = settings.active;
@@ -634,7 +685,22 @@ async function boot() {
   }
   if (a) saveSettings({ active: null });
   if (!settings.key) return openWelcome();
-  locate({ quiet: true, move: form.gps });
+  if (!here) locate();
 }
 boot();
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+
+// De retour dans l'appli (après un passage dans les réglages, par exemple) : on réessaie.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  if (settings.key && !outing && view === 'plan' && form.gps && Date.now() - hereAt > 5 * 60_000) locate();
+  navigator.serviceWorker?.getRegistration().then((r) => r?.update()).catch(() => {});
+});
+
+if ('serviceWorker' in navigator) {
+  // Nouvelle version trouvée à l'ouverture : elle s'affiche tout de suite, sauf si une action est en cours.
+  const known = navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (known && !outing && !searching && !picking && view === 'plan' && !document.querySelector('dialog[open]') && performance.now() < 20_000) location.reload();
+  });
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+}

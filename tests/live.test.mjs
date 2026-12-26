@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createTracker } from '../js/live.js';
+import { createTracker, findPosition } from '../js/live.js';
 import { sample, pathLength } from '../js/geo.js';
 
 const out = Array.from({ length: 41 }, (_, i) => [2 + i / 1000, 48 + Math.sin(i / 5) / 500]);
@@ -33,6 +33,29 @@ test('écart signalé après 3 positions, puis levé au retour sur le tracé', (
   t.update(far, 5);
   assert.ok(t.update(far, 5).off > 100);
   assert.equal(t.update(out[5], 5).off, 0);
+});
+
+const chip = (watch, once) => ({ watchPosition: (ok, no) => { watch(ok, no); return 7; }, getCurrentPosition: once, clearWatch(id) { this.cleared = id; } });
+const at = (accuracy) => ({ coords: { longitude: 2, latitude: 48, accuracy } });
+
+test('position : la réponse approchée est affinée par le GPS', async () => {
+  const geo = chip((ok) => setTimeout(ok, 60, at(8)), (ok) => setTimeout(ok, 10, at(900)));
+  const seen = [];
+  assert.equal((await findPosition({ geo, onFix: (p) => seen.push(p.coords.accuracy) })).coords.accuracy, 8);
+  assert.deepEqual(seen, [900, 8]);
+  assert.equal(geo.cleared, 7);
+});
+
+test('position : un échec passager n’arrête pas la recherche', async () => {
+  const geo = chip((ok, no) => { setTimeout(no, 5, { code: 2 }); setTimeout(ok, 60, at(12)); }, (ok, no) => setTimeout(no, 5, { code: 3 }));
+  assert.equal((await findPosition({ geo })).coords.accuracy, 12);
+});
+
+test('position : approchée si rien de mieux, refus immédiat, échec avec sa cause', async () => {
+  const none = () => {};
+  assert.equal((await findPosition({ geo: chip(none, (ok) => ok(at(700))), settle: 30 })).coords.accuracy, 700);
+  await assert.rejects(findPosition({ geo: chip((ok, no) => no({ code: 1 }), none) }), (e) => e.code === 1);
+  await assert.rejects(findPosition({ geo: chip((ok, no) => no({ code: 2 }), none), patience: 30 }), (e) => e.code === 2);
 });
 
 test('un saut du GPS ne compte pas dans la distance parcourue', () => {
