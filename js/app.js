@@ -120,7 +120,7 @@ function go(name) {
   const tab = name === 'results' ? (results?.saved ? 'saved' : 'plan') : name;
   $$('#nav button').forEach((b) => (b.dataset.go === tab ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current')));
   if (name !== 'live') banner(null);
-  if (name === 'plan') { map.clear(); showPins(); renderPlan(); if (!form.start && settings.key) locate(); }
+  if (name === 'plan') { map.clear(); showPins(); renderPlan(); if (!form.start && settings.key) autoLocate(); }
   if (name === 'results') { renderResults(); drawResults(true); }
   if (name === 'saved') renderSaved();
   if (name === 'settings') renderSettings();
@@ -131,6 +131,16 @@ function go(name) {
 const LOOKING = '<span>Je cherche ta position…</span>';
 let locating = null; // recherche de position en cours
 let hereAt = 0;
+
+// Sur l'iPhone, une appli installée peut être refusée sans question si elle demande la position toute seule :
+// la première fois, on attend que la personne touche un bouton.
+function autoLocate() {
+  if (isIos && installed && !settings.gpsOk) {
+    if (view === 'plan' && !picking) banner('<span>Partir de ta position ?</span><button data-act="locate">Me localiser</button>');
+    return Promise.resolve(null);
+  }
+  return locate();
+}
 
 function paintStart() {
   const el = $('#view-plan [data-kind=start] strong');
@@ -167,14 +177,15 @@ function locate({ asStart = false } = {}) {
     };
     try {
       const { coords } = await findPosition({ onFix });
-      if (form.gps) saveSettings({ lastStart: { point: here, name: 'Dernière position connue' } });
+      saveSettings({ gpsOk: true, ...(form.gps ? { lastStart: { point: here, name: 'Dernière position connue' } } : {}) });
       if (coords.accuracy > 150) toast(`Position approximative, à ${Math.round(coords.accuracy)} m près. Réessaie dehors ou déplace le départ.`, 6500);
       else if (asStart && manual && form.gps) toast('Le départ est de nouveau ta position.');
       return here;
     } catch (e) {
       if (asStart && manual && form.start) form.gps = false;
+      if (e.code === 1) saveSettings({ gpsOk: false });
       let text = e.code === 1
-        ? 'L’iPhone refuse de donner ta position à Tracé (code 1). Ferme complètement l’appli, rouvre-la et accepte.'
+        ? 'L’iPhone refuse de donner ta position à Tracé (code 1). Tu peux choisir ton départ : touche « Départ », plus bas.'
         : `Position introuvable pour l’instant (code ${e.code}). Réessaie dehors ou choisis ton départ.`;
       const last = settings.lastStart;
       if (!form.start && last) {
@@ -539,7 +550,7 @@ async function saveKey(btn) {
     await api.check();
     saveSettings({ key });
     toast('Clé acceptée, tout est prêt');
-    if ($('#welcome').open) { $('#welcome').close(); locate(); } else renderSettings();
+    if ($('#welcome').open) { $('#welcome').close(); autoLocate(); } else renderSettings();
   } catch (e) {
     settings.key = old;
     toast(e.kind === 'key' ? 'Clé refusée. Copie-la en entier depuis ton compte openrouteservice.' : e.message, 6500);
@@ -628,7 +639,8 @@ const actions = {
   finish: finishOuting,
   follow: () => { outing.follow = true; if (outing.last) map.show(outing.last, 16); banner(null); },
   'save-key': saveKey,
-  'close-welcome': () => { $('#welcome').close(); locate(); },
+  'close-welcome': () => { $('#welcome').close(); autoLocate(); },
+  locate: () => locate({ asStart: true }),
 };
 
 document.addEventListener('click', async (e) => {
@@ -685,14 +697,14 @@ async function boot() {
   }
   if (a) saveSettings({ active: null });
   if (!settings.key) return openWelcome();
-  if (!here) locate();
+  if (!here) autoLocate();
 }
 boot();
 
 // De retour dans l'appli (après un passage dans les réglages, par exemple) : on réessaie.
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
-  if (settings.key && !outing && view === 'plan' && form.gps && Date.now() - hereAt > 5 * 60_000) locate();
+  if (settings.key && !outing && view === 'plan' && form.gps && Date.now() - hereAt > 5 * 60_000) autoLocate();
   navigator.serviceWorker?.getRegistration().then((r) => r?.update()).catch(() => {});
 });
 

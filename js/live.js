@@ -94,8 +94,13 @@ export function findPosition({ geo = navigator.geolocation, onFix = () => {}, pa
       code = e.code;
       if (e.code === 1) end(); // refus : inutile d'insister
     };
-    watch = geo.watchPosition(fix, fail, { enableHighAccuracy: true, maximumAge: 10_000, timeout: patience });
-    if (over) geo.clearWatch(watch);
-    else geo.getCurrentPosition(fix, fail, { enableHighAccuracy: false, maximumAge: 60_000, timeout: patience });
+    // Une seule demande à la fois : iOS peut refuser net une appli installée qui en envoie plusieurs.
+    const refine = () => {
+      if (over || watch !== undefined) return;
+      watch = geo.watchPosition(fix, fail, { enableHighAccuracy: true, maximumAge: 10_000, timeout: patience });
+      if (over) geo.clearWatch(watch);
+    };
+    geo.getCurrentPosition((p) => { fix(p); refine(); }, (e) => { fail(e); refine(); },
+      { enableHighAccuracy: false, maximumAge: 60_000, timeout: 10_000 });
   });
 }

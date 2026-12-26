@@ -39,7 +39,7 @@ const chip = (watch, once) => ({ watchPosition: (ok, no) => { watch(ok, no); ret
 const at = (accuracy) => ({ coords: { longitude: 2, latitude: 48, accuracy } });
 
 test('position : la réponse approchée est affinée par le GPS', async () => {
-  const geo = chip((ok) => setTimeout(ok, 60, at(8)), (ok) => setTimeout(ok, 10, at(900)));
+  const geo = chip((ok) => setTimeout(ok, 30, at(8)), (ok) => setTimeout(ok, 10, at(900)));
   const seen = [];
   assert.equal((await findPosition({ geo, onFix: (p) => seen.push(p.coords.accuracy) })).coords.accuracy, 8);
   assert.deepEqual(seen, [900, 8]);
@@ -54,8 +54,8 @@ test('position : un échec passager n’arrête pas la recherche', async () => {
 test('position : approchée si rien de mieux, refus immédiat, échec avec sa cause', async () => {
   const none = () => {};
   assert.equal((await findPosition({ geo: chip(none, (ok) => ok(at(700))), settle: 30 })).coords.accuracy, 700);
-  await assert.rejects(findPosition({ geo: chip((ok, no) => no({ code: 1 }), none) }), (e) => e.code === 1);
-  await assert.rejects(findPosition({ geo: chip((ok, no) => no({ code: 2 }), none), patience: 30 }), (e) => e.code === 2);
+  await assert.rejects(findPosition({ geo: chip(() => assert.fail('une seule demande'), (ok, no) => no({ code: 1 })) }), (e) => e.code === 1);
+  await assert.rejects(findPosition({ geo: chip((ok, no) => no({ code: 2 }), (ok, no) => no({ code: 3 })), patience: 30 }), (e) => e.code === 2);
 });
 
 test('un saut du GPS ne compte pas dans la distance parcourue', () => {

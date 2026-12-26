@@ -281,6 +281,30 @@ try {
   assert.deepEqual(c.problems, []);
   await c.ctx.close();
 
+  say('position : appli installée, demandée seulement au toucher');
+  const d = (current = await open(browser, { permissions: [] }));
+  await d.page.addInitScript(oldSettings);
+  await d.page.addInitScript(chip, 'ok');
+  await d.page.addInitScript(() => {
+    Object.defineProperty(navigator, 'standalone', { value: true });
+    window.asked = 0;
+    const ask = navigator.geolocation.getCurrentPosition;
+    navigator.geolocation.getCurrentPosition = (...x) => { window.asked++; ask(...x); };
+  });
+  await d.page.goto(URL_);
+  const me = d.page.getByRole('button', { name: 'Me localiser' });
+  await me.waitFor();
+  await d.page.waitForTimeout(500);
+  assert.equal(await d.page.evaluate(() => window.asked), 0);
+  if (shots) await d.page.screenshot({ path: `${shots}/14-me-localiser.png` });
+  await me.click();
+  await d.page.locator('.pick', { hasText: 'Départ' }).getByText('Ma position').waitFor({ timeout: 4000 });
+  assert.equal(await d.page.evaluate(() => window.asked), 1);
+  await d.page.reload();
+  await d.page.locator('.pick', { hasText: 'Départ' }).getByText('Ma position').waitFor({ timeout: 4000 }); // ensuite, c'est automatique
+  assert.deepEqual(d.problems, []);
+  await d.ctx.close();
+
   say('petit écran et écran large');
   for (const [name, viewport] of [['11-iphone-se', { width: 320, height: 568 }], ['12-paysage', { width: 844, height: 390 }]]) {
     const o = (current = await open(browser, { viewport }));
