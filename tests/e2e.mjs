@@ -301,7 +301,14 @@ try {
   await d.page.locator('.pick', { hasText: 'Départ' }).getByText('Ma position').waitFor({ timeout: 4000 });
   assert.equal(await d.page.evaluate(() => window.asked), 1);
   await d.page.reload();
-  await d.page.locator('.pick', { hasText: 'Départ' }).getByText('Ma position').waitFor({ timeout: 4000 }); // ensuite, c'est automatique
+  await me.waitFor(); // toujours au toucher, jamais tout seul
+  await d.page.evaluate(() => { window.gpsMode = 'denied'; });
+  await me.click();
+  await d.page.getByText(/refuse de donner ta position.*Réessayer/).waitFor();
+  if (shots) { await d.page.waitForTimeout(400); await d.page.screenshot({ path: `${shots}/15-reessayer.png` }); }
+  await d.page.getByRole('button', { name: 'Réessayer' }).click();
+  await me.click();
+  await d.page.locator('.pick', { hasText: 'Départ' }).getByText('Ma position').waitFor({ timeout: 4000 });
   assert.deepEqual(d.problems, []);
   await d.ctx.close();
 

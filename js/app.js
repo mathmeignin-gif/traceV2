@@ -132,10 +132,10 @@ const LOOKING = '<span>Je cherche ta position…</span>';
 let locating = null; // recherche de position en cours
 let hereAt = 0;
 
-// Sur l'iPhone, une appli installée peut être refusée sans question si elle demande la position toute seule :
-// la première fois, on attend que la personne touche un bouton.
+// Défaut d'iOS 26 et 27 : une appli installée est parfois refusée sans question (code 1), même autorisée.
+// On ne demande donc jamais la position tout seul : on attend que la personne touche un bouton.
 function autoLocate() {
-  if (isIos && installed && !settings.gpsOk) {
+  if (isIos && installed) {
     if (view === 'plan' && !picking) banner('<span>Partir de ta position ?</span><button data-act="locate">Me localiser</button>');
     return Promise.resolve(null);
   }
@@ -177,15 +177,16 @@ function locate({ asStart = false } = {}) {
     };
     try {
       const { coords } = await findPosition({ onFix });
-      saveSettings({ gpsOk: true, ...(form.gps ? { lastStart: { point: here, name: 'Dernière position connue' } } : {}) });
+      if (form.gps) saveSettings({ lastStart: { point: here, name: 'Dernière position connue' } });
       if (coords.accuracy > 150) toast(`Position approximative, à ${Math.round(coords.accuracy)} m près. Réessaie dehors ou déplace le départ.`, 6500);
       else if (asStart && manual && form.gps) toast('Le départ est de nouveau ta position.');
       return here;
     } catch (e) {
       if (asStart && manual && form.start) form.gps = false;
-      if (e.code === 1) saveSettings({ gpsOk: false });
+      // Un refus reste collé à la page ouverte : il faut la recharger pour pouvoir redemander.
+      if (e.code === 1 && view === 'plan' && !picking) banner('<span>Position refusée</span><button data-act="retry-gps">Réessayer</button>', true);
       let text = e.code === 1
-        ? 'L’iPhone refuse de donner ta position à Tracé (code 1). Tu peux choisir ton départ : touche « Départ », plus bas.'
+        ? 'L’iPhone refuse de donner ta position à Tracé (code 1). Touche Réessayer, ou choisis ton départ plus bas.'
         : `Position introuvable pour l’instant (code ${e.code}). Réessaie dehors ou choisis ton départ.`;
       const last = settings.lastStart;
       if (!form.start && last) {
@@ -561,7 +562,7 @@ function openWelcome() {
   const step = (title, body) => `<li><div><h2>${title}</h2>${body}</div></li>`;
   const install = isIos && !installed;
   $('#welcome').innerHTML = `<div tabindex="-1" autofocus style="outline:0"><h1>Tracé</h1><p style="margin-top:8px">Donne une distance, je te trouve 3 parcours.</p><ol class="steps">
-    ${install ? step('Installe l’appli', '<p>Dans Safari, touche Partager puis « Sur l’écran d’accueil ». Ouvre ensuite Tracé depuis son icône pour faire la suite : la clé saisie ici ne serait pas reprise dans l’appli installée.</p>') : ''}
+    ${install ? step('Installe l’appli', '<p>Touche Partager, puis « Sur l’écran d’accueil ». Désactive « Ouvrir comme web app » : l’icône ouvrira Tracé dans Safari, où ta position marche mieux. Continue ensuite ici. Si tu le laisses activé, colle plutôt ta clé dans l’appli installée.</p>') : ''}
     ${step('Crée ton compte gratuit', `<p>C’est openrouteservice qui calcule les itinéraires. Crée ton compte, puis copie ta clé (« API key »).</p><a class="plain" href="${KEY_URL}" target="_blank" rel="noopener">Ouvrir openrouteservice</a>`)}
     ${step('Colle ta clé', keyField('Elle reste sur ce téléphone'))}
   </ol><button class="plain" data-act="close-welcome">Plus tard</button></div>`;
@@ -641,6 +642,7 @@ const actions = {
   'save-key': saveKey,
   'close-welcome': () => { $('#welcome').close(); autoLocate(); },
   locate: () => locate({ asStart: true }),
+  'retry-gps': () => location.reload(),
 };
 
 document.addEventListener('click', async (e) => {
